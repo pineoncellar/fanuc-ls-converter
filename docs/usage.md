@@ -1,0 +1,88 @@
+# fanuc-ls-converter
+
+将现场旧系统（`R-2000iB/210F`）导出的 FANUC `.LS` 笛卡尔程序保格式反算为关节角 `.LS`，并同步生成新系统（`R-2000iC/125L`）笛卡尔 `.LS`。
+
+## 快速开始
+
+```bash
+uv sync
+uv run fanuc-ls-converter verify
+uv run fanuc-ls-converter convert SAMPLE.LS -o out
+uv run fanuc-ls-converter convert export_dir -r -o out_batch
+uv run fanuc-ls-gui
+```
+
+## 图形界面（现场 Win10）
+
+`uv run fanuc-ls-gui` 启动原生 `tkinter` 桌面工具（窗口标题 `FANUC 210F -> 125L .LS 转换工具`），零额外第三方 GUI 依赖，含三个页签：
+
+- 「LS 批量/单文件转换」：选择 `.LS` 文件或程序目录、自动推导输出目录，可选输出模式（两者/仅关节角/仅 125L 笛卡尔）、递归子目录、机型与连杆覆盖、UFRAME/UTOOL，后台线程转换并实时显示进度条、文件汇总表与告警日志；转换中不阻塞界面，转换期间可复制日志。
+- 「单点正逆解速算」：笛卡尔 -> 关节角与 125L 坐标（预填实测示例点），以及关节角 -> 210F/125L 正解对比，方便在现场示教器旁随时核对。
+- 「模型精度自检」：首次切到本页自动运行 `verify_benchmark()`，展示 12 组 210F 实测点、4 组 125L 仿真点与 8 组新真机 125L 实测点完整校验结果。
+
+支持把 `.LS` 文件或目录直接拖到 `.exe` 图标上启动并自动预填输入/输出路径；命令行 `uv run fanuc-ls-gui --self-test` 可静默自检 GUI 依赖与转换链路。
+
+### 打包 Win10 单文件 exe
+
+在项目根执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_exe.ps1
+```
+
+脚本把 `PYINSTALLER_CONFIG_DIR` 指向项目内 `build\pyi_cache`（不依赖系统 AppData），并生成两份产物：
+
+- `dist\FANUC-LS-Converter.exe`：单文件版，通过 `--runtime-tmpdir .` 在 `.exe` 同级目录解压临时 `_MEI*` 文件（需所在目录可写，退出后自动删除），完全不依赖系统 `%TEMP%`，可直接拷贝到现场电脑双击运行。
+- `dist\FANUC-LS-Converter-portable\`：绿色目录版（`FANUC-LS-Converter-portable.exe` + `_internal\`），免解压、运行时完全不创建任何临时目录，启动更快，适合系统临时目录或同级目录权限更严格的环境。
+
+两份产物均为无控制台窗口（`--windowed`）GUI 程序；脚本构建完成后自动清理生成的 `*.spec`。`build/`、`dist/` 与 `*.spec` 已在 `.gitignore` 中忽略。
+
+## 目录地图
+
+| 路径 | 说明 |
+| --- | --- |
+| `src/fanuc_ls_converter/` | `kinematics.py` 解析正逆运动学；`ls_io.py` 保格式解析与 GP1 改写；`converter.py` 单文件/批量转换与报告；`cli.py` 命令行入口；`gui.py` tkinter 桌面界面；`validation_data.py` 基准点校验 |
+| `tests/` | `test_kinematics.py` 运动学单测、`test_ls_io.py` 格式单测、`test_converter_and_cli.py` 端到端与现场回归、`test_gui.py` GUI 与进度回调单测 |
+| `scripts/` | `run_gui.py` PyInstaller 顶层入口；`build_exe.ps1` 一键构建 Win10 单文件 exe |
+| `pyproject.toml` | 包定义、依赖（`numpy`）与命令入口 `fanuc-ls-converter` / `fanuc-ls-convert` / `fanuc-ls-gui` |
+
+## 机型参数
+
+| 机型 | a1 (mm) | a2 (mm) | a3 (mm) | d4 (mm) | d6 (mm) |
+| --- | --- | --- | --- | --- | --- |
+| `210F`（R-2000iB/210F） | 312 | 1075 | 225 | 1280 | 235 |
+| `125L`（R-2000iC/125L） | 312 | 1075 | 225 | 1730 | 215 |
+
+`d6` 相差 20 mm 是两机型官方腕心到法兰距离之差，属机型固有参数差异（此前与 `165F` 对比时曾误疑为法兰垫片厚度）。
+
+## 常用选项与输出
+
+输出按 `joint/`（旧机型关节角版）与 `125l/`（新机型笛卡尔版）分目录写入，文件名与 `/PROG` 程序名保持原样（FANUC 程序名 ≤ 8 字符）；同时输出 `conversion_report.json` 与 UTF-8-SIG 编码的 `conversion_report.csv`。
+
+| 选项 | 说明 |
+| --- | --- |
+| `--only both\|joint\|cart` | 选择输出内容，默认 `both` |
+| `--uframe X,Y,Z,W,P,R` | 用户坐标系（`--utool` 为工具坐标系） |
+| `--target-d6` | 覆盖目标机型 `d6`（mm），另有 `--source-d4/--source-d6/--target-d4` |
+| `--convert-existing-joint` | 新机型版也将原有关节点转为笛卡尔点 |
+| `--preserve-pulses` / `--no-preserve-pulses` | 默认开启 210F->125L 保脉冲换算；纯同关节角模式用 `--no-preserve-pulses` |
+| `--sync-filename` | 同步 `FILE_NAME` 属性为 `/PROG` 程序名 |
+| `-r` / `--recursive` | 目录模式递归子目录；非 TP 的 `.ls` 日志自动跳过并记入 `skipped_files` |
+
+## 保脉冲减速比与轴耦合换算（默认开启）
+
+210F 升级到 125L 后各轴减速比与轴耦合系数不同，同一物理关节角对应的电机编码器脉冲数也不同。默认开启保脉冲模式，按两者 `sysvars.sv` 的 `$INTERACTION`（rad/pulse）矩阵与 `$AXS_COUPLE`（J3-J2 耦合）换算目标机型关节角：
+
+- 换算矩阵 `T = (C_125L @ M_125L) @ inv(C_210F @ M_210F)`，笛卡尔点先用 210F 逆解得到源关节角（用于下一点奇异点连续性），再经 `T` 得到 125L 关节角并正解回代校验。
+- 原有 `J` 关节点同样按 `T` 折算并改写为目标机型关节角，同时核查 125L 软限位。
+- 现场 `sysvars.sv` 核验：新旧矩阵对角比值即各轴减速比变化；`sysmast.sv` 的 `$SPC_COUNT` 与 `$MOSIGN`（J2 与其余轴方向相反）确认符号一致；升级前后 `$MASTER_COUN` 差值为 0 脉冲，换算无需附加零位偏移。
+- 现场 8 组新真机 125L 实测点已纳入 `verify_benchmark()`，与 210F/125L 原有基准点一并校验。
+- 125L 的 J2 软限位为 `[-60, 76]`，折算后源关节角较高的点可能超出 `J2=76°`（或 J4 ±360°）并产生软限位告警，点位仍保留输出供现场确认，不会直接失败。
+- 若只需沿用原关节角（不做脉冲折算），使用 `--no-preserve-pulses`，或在 GUI 取消勾选「保脉冲减速比换算(210F→125L)」。
+
+## 约束与现场注意
+
+- 默认 `UF=0 / UT=0`，程序中使用非零用户系且未传 `--uframe` 时会给出告警并按 `UF0` 处理。
+- `GP3:` 独立外轴组原样保留，不参与换算。
+- 关节版中若程序含 `L`/`C` 指令引用点位会给出告警，需确认目标控制器行为，或优先使用 `125L` 笛卡尔版。
+- 现场若缺少 `R796`（ASCII Program Loader）选件，需经 ROBOGUIDE 编译为 `.TP` 后再导入真机。
