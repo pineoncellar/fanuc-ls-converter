@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+*.spec
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Pytest 临时目录
+pytest-of-*/
+.pytest_tmp/
+
+# 本地产线转换目录与临时目录
+output_*/
+.tmp/

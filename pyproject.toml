@@ -1,0 +1,27 @@
+[project]
+name = "fanuc-ls-converter"
+version = "0.1.0"
+description = "FANUC .LS 程序跨机型运动学转换工具（210F 与 125L 笛卡尔/关节互转）"
+readme = "README.md"
+authors = [
+    { name = "pine", email = "dijsds@163.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.4.6",
+]
+
+[project.scripts]
+fanuc-ls-converter = "fanuc_ls_converter:main"
+fanuc-ls-convert = "fanuc_ls_converter:main"
+fanuc-ls-gui = "fanuc_ls_converter.gui:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+]
