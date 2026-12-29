@@ -9,8 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from fanuc_ls_converter import ConvertOptions, convert_path, forward_kinematics, get_model
-from fanuc_ls_converter.gui import ConverterApp
+from fanuc_ls_converter import (
+    ConvertOptions,
+    convert_path,
+    forward_kinematics,
+    get_model,
+    remap_joints_preserve_pulses,
+)
+from fanuc_ls_converter.gui import ConverterApp, SHOP_DISPLAY_COLUMNS, TREE_COLUMNS
+from fanuc_ls_converter.gui_widgets import BLUE, resolve_asset_path
 from fanuc_ls_converter.ls_io import format_gp1_cartesian
 
 JOINT_HOME = (0.0, 0.0, 0.0, 0.0, -30.0, 0.0)
@@ -22,6 +29,21 @@ def _sample_ls(prog: str = "GUITEST1") -> str:
     fk = forward_kinematics(JOINT_HOME, model)
     nl = "\r\n"
     body = format_gp1_cartesian(0, 0, fk.xyz_mm, fk.wpr_deg, fk.config.format(), newline=nl)
+    return (
+        f"/PROG  {prog}{nl}/ATTR{nl}FILE_NAME\t= OLD;{nl}/MN{nl}"
+        f"   1:J P[1] 100% FINE    ;{nl}/POS{nl}"
+        f"P[1]{{{nl}   GP1:{nl}{body}}};{nl}/END{nl}"
+    )
+
+
+def _repair_pose_ls(prog: str, target_joints: tuple[float, ...]) -> str:
+    """按 125L 意图关节角反向保脉冲构建无导轨笛卡尔程序，用于触发 J2 超限 L2 修复。"""
+    source_joints = remap_joints_preserve_pulses(
+        target_joints, get_model("125L"), get_model("210F")
+    )
+    fk = forward_kinematics(source_joints, get_model("210F"))
+    nl = "\r\n"
+    body = format_gp1_cartesian(0, 1, fk.xyz_mm, fk.wpr_deg, fk.config.format(), newline=nl)
     return (
         f"/PROG  {prog}{nl}/ATTR{nl}FILE_NAME\t= OLD;{nl}/MN{nl}"
         f"   1:J P[1] 100% FINE    ;{nl}/POS{nl}"
@@ -195,6 +217,86 @@ def test_build_convert_options_from_form(app):
         app.build_convert_options()
 
 
+def test_auto_repair_toggle_default_and_strategy(app):
+    assert app.auto_repair_var.get() is True
+    assert app.build_convert_options().auto_repair_limits is True
+    assert "自动调整超限点(L1/L2)开启" in app.strategy_var.get()
+
+    app.auto_repair_var.set(False)
+    app._refresh_strategy_text()
+    assert app.build_convert_options().auto_repair_limits is False
+    assert "自动调整超限点关闭" in app.strategy_var.get()
+    app.auto_repair_var.set(True)
+    app._refresh_strategy_text()
+    assert app.build_convert_options().auto_repair_limits is True
+
+
+def test_rail_sign_option(app):
+    assert app.build_convert_options().rail_axis_sign == 1.0
+    app.rail_sign_var.set("-1.0")
+    assert app.build_convert_options().rail_axis_sign == -1.0
+    app.rail_sign_var.set("+1.0")
+    assert app.build_convert_options().rail_axis_sign == 1.0
+
+
+def test_auto_repair_report_summary_and_detail(app, tmp_path):
+    src = _write_sample(
+        tmp_path / "src" / "L2POSE.LS",
+        _repair_pose_ls("L2POSE", (40.0, 77.0, -40.0, 10.0, -50.0, 20.0)),
+    )
+    report = convert_path(src, tmp_path / "out", app.build_convert_options())
+    assert report.auto_repair_limits is True
+    assert report.total_repaired_l2 == 1
+    app._populate_report(report)
+
+    summary = app.detail_text.get("1.0", "end")
+    assert "超限自动调整: 开启" in summary
+    assert "自动调整点数: L1 无损 0 | L2 微调 1" in summary
+
+    children = app.tree.get_children()
+    app.tree.selection_set(children[0])
+    app._on_tree_select()
+    verdict = app.file_verdict_var.get()
+    assert "已自动调整 1 个超限点" in verdict
+    assert "L1 无损 0 / L2 微调 1" in verdict
+    detail = app.detail_text.get("1.0", "end")
+    assert "自动调整: L1 无损 0 | L2 微调 1" in detail
+    assert "[L2_POSE]" in detail
+    assert "ΔP=" in detail
+
+
+def test_high_risk_and_wjnt_report_display(app, tmp_path):
+    src = _write_sample(
+        tmp_path / "src" / "HIGHRISK.LS",
+        _repair_pose_ls("HIGHRISK", (10.0, 20.0, -40.0, 10.0, 150.0, 20.0)),
+    )
+    report = convert_path(src, tmp_path / "out", app.build_convert_options())
+    assert report.total_risk_high == 1
+    assert report.files[0].result.high_risk_points == (1,)
+    app._populate_report(report)
+
+    children = app.tree.get_children()
+    assert len(children) == 1
+    assert app.tree.item(children[0], "values")[-1] == "含高风险"
+    assert app.file_list_open_var.get() is True
+    assert "高风险" in app.verdict_title_var.get()
+    assert "T1" in app.verdict_title_var.get()
+    summary = app.detail_text.get("1.0", "end")
+    assert "WJNT 奇异点修复" in summary
+    assert "风险分级点数(腕部/扫描球)" in summary
+    assert "高风险点 [HIGHRISK.LS]" in summary
+
+    app.tree.selection_set(children[0])
+    app._on_tree_select()
+    verdict = app.file_verdict_var.get()
+    assert "P[" in verdict
+    assert "提醒" in verdict
+    detail = app.detail_text.get("1.0", "end")
+    assert "风险分级" in detail
+    assert "WJNT 奇异点修复" in detail
+    assert "高风险点号清单: P[1]" in detail
+
+
 def test_single_point_inverse_and_forward(app):
     inverse = app.calculate_cartesian_to_joint()
     expected = (-111.239, 26.073, -40.921, -69.138, -23.560, 28.632)
@@ -290,3 +392,120 @@ def test_single_point_preserve_limit_warning_tag(app):
     pos = content.index("超出软限位")
     line_no = content[:pos].count("\n") + 1
     assert "warn" in app.inv_text.tag_names(f"{line_no}.0")
+
+
+# ------- 图标、双模式与可视化报告 -------
+
+
+def _pose_ls(
+    prog: str,
+    *,
+    uf: int = 0,
+    xyz: tuple[float, float, float] | None = None,
+    wpr: tuple[float, float, float] | None = None,
+    config: str = "N U T, 0, 0, 0",
+) -> str:
+    if xyz is None or wpr is None:  # 状态：默认取基准关节角正解位姿
+        fk = forward_kinematics(JOINT_HOME, get_model("210F"))
+        if xyz is None:
+            xyz = fk.xyz_mm
+        if wpr is None:
+            wpr = fk.wpr_deg
+    nl = "\r\n"
+    body = format_gp1_cartesian(uf, 0, xyz, wpr, config, newline=nl)
+    return (
+        f"/PROG  {prog}{nl}/ATTR{nl}FILE_NAME\t= OLD;{nl}/MN{nl}"
+        f"   1:J P[1] 100% FINE    ;{nl}/POS{nl}"
+        f"P[1]{{{nl}   GP1:{nl}{body}}};{nl}/END{nl}"
+    )
+
+
+def test_resolve_asset_icons_exist():
+    assert resolve_asset_path("app_icon.ico").exists()
+    assert resolve_asset_path("app_icon.png").exists()
+
+
+def test_shop_floor_default_mode_and_toggles(app):
+    assert app.engineer_mode_var.get() is False
+    assert tuple(app.tree["displaycolumns"]) == SHOP_DISPLAY_COLUMNS
+    assert app.log_visible_var.get() is False
+
+    app._toggle_log_drawer()
+    assert app.log_visible_var.get() is True
+    app._toggle_log_drawer()
+    assert app.log_visible_var.get() is False
+
+    app._toggle_engineer_mode()
+    assert app.engineer_mode_var.get() is True
+    assert tuple(app.tree["displaycolumns"]) == TREE_COLUMNS
+    assert app.log_visible_var.get() is True
+    assert str(app.notebook.tab(app.tab_point, "state")) == "normal"
+    assert str(app.notebook.tab(app.tab_verify, "state")) == "normal"
+
+
+def test_dashboard_verdict_and_filter_across_pass_warn_fail(app, tmp_path):
+    # 初始未转换状态：结果区、文件清单与日志抽屉全部折叠
+    assert app.results_visible_var.get() is False
+    assert app.file_list_open_var.get() is False
+    assert app.log_visible_var.get() is False
+
+    # 干净 100% 通过批次：仅展示结论卡，文件清单保持收起
+    pass_dir = tmp_path / "clean"
+    _write_sample(pass_dir / "PASS.LS", _pose_ls("PASSPROG"))
+    pass_report = convert_path(pass_dir, tmp_path / "out_clean", ConvertOptions())
+    app._populate_report(pass_report)
+    assert app.results_visible_var.get() is True
+    assert app.file_list_open_var.get() is False
+    assert "成功" in app.verdict_title_var.get()
+    app._toggle_file_list()
+    assert app.file_list_open_var.get() is True
+
+    # 混合批次：存在告警/失败时自动展开 5 列精简清单
+    src_dir = tmp_path / "batch"
+    _write_sample(src_dir / "PASS.LS", _pose_ls("PASSPROG"))
+    _write_sample(src_dir / "WARN.LS", _pose_ls("WARNPROG", uf=1))
+    _write_sample(
+        src_dir / "FAIL.LS",
+        _pose_ls("FAILPROG", xyz=(99999.0, 0.0, 0.0)),
+    )
+    report = convert_path(src_dir, tmp_path / "out", ConvertOptions())
+    app._populate_report(report)
+
+    assert app.results_visible_var.get() is True
+    assert app.file_list_open_var.get() is True
+    assert "失败" in app.verdict_title_var.get()
+    assert "禁止拷贝上机" in app.verdict_title_var.get()
+
+    assert len(app.tree.get_children()) == 3
+
+    app._on_filter_click("fail")
+    fail_items = app.tree.get_children()
+    assert len(fail_items) == 1
+    assert app.tree.item(fail_items[0], "values")[0] == "FAIL.LS"
+    assert app._filter_buttons["fail"].cget("bg") == BLUE
+    app.tree.selection_set(fail_items[0])
+    app._on_tree_select()
+    assert "失败" in app.file_verdict_var.get()
+    assert "禁止拷贝上机" in app.file_verdict_var.get()
+
+    app._on_filter_click("warn")
+    warn_items = app.tree.get_children()
+    assert len(warn_items) == 1
+    assert app.tree.item(warn_items[0], "values")[0] == "WARN.LS"
+    assert app._filter_buttons["warn"].cget("bg") == BLUE
+    app.tree.selection_set(warn_items[0])
+    app._on_tree_select()
+    assert "提醒" in app.file_verdict_var.get()
+
+    app._on_filter_click("ok")
+    ok_items = app.tree.get_children()
+    assert len(ok_items) == 1
+    assert app.tree.item(ok_items[0], "values")[0] == "PASS.LS"
+    assert app._filter_buttons["ok"].cget("bg") == BLUE
+    app.tree.selection_set(ok_items[0])
+    app._on_tree_select()
+    assert "检验通过" in app.file_verdict_var.get()
+
+    app._on_filter_click("all")
+    assert len(app.tree.get_children()) == 3
+    assert app._filter_buttons["all"].cget("bg") == BLUE

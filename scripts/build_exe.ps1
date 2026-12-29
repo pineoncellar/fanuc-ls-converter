@@ -13,8 +13,16 @@ $pyiCacheDir = Join-Path $projectRoot "build\pyi_cache"
 New-Item -ItemType Directory -Path $pyiCacheDir -Force | Out-Null
 $env:PYINSTALLER_CONFIG_DIR = $pyiCacheDir
 
+# 状态：定位应用图标与资源目录
+$iconPath = Join-Path $projectRoot "src\fanuc_ls_converter\assets\app_icon.ico"
+$assetsData = "src/fanuc_ls_converter/assets;fanuc_ls_converter/assets"
+if (-not (Test-Path $iconPath)) {  # 状态：图标缺失时终止构建
+    Write-Error "未找到应用图标: $iconPath"
+    exit 1
+}
+
 # 1) 单文件版：通过 "--runtime-tmpdir=." 在同级目录解压临时 _MEI*，完全不依赖系统 %TEMP%
-uv run pyinstaller --noconfirm --clean --onefile --windowed "--runtime-tmpdir=." --name FANUC-LS-Converter --paths src --collect-submodules fanuc_ls_converter scripts/run_gui.py
+uv run pyinstaller --noconfirm --clean --onefile --windowed "--runtime-tmpdir=." --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter --paths src --collect-submodules fanuc_ls_converter scripts/run_gui.py
 if ($LASTEXITCODE -ne 0) {  # 状态：构建命令失败直接透传退出码
     exit $LASTEXITCODE
 }
@@ -22,7 +30,7 @@ $specPath = Join-Path $projectRoot "FANUC-LS-Converter.spec"
 if (Test-Path $specPath) { Remove-Item $specPath -Force }  # 状态：清理生成的 spec 文件
 
 # 2) 绿色目录版：免解压、运行时完全不创建任何临时目录
-uv run pyinstaller --noconfirm --clean --onedir --windowed --name FANUC-LS-Converter-portable --paths src --collect-submodules fanuc_ls_converter scripts/run_gui.py
+uv run pyinstaller --noconfirm --clean --onedir --windowed --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter-portable --paths src --collect-submodules fanuc_ls_converter scripts/run_gui.py
 if ($LASTEXITCODE -ne 0) {  # 状态：构建命令失败直接透传退出码
     exit $LASTEXITCODE
 }

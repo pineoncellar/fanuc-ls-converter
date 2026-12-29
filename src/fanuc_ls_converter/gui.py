@@ -14,6 +14,34 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 import tkinter as tk
 
 from .converter import BatchConversionReport, ConvertOptions, FileConversionRecord, PointReport, convert_path
+from .gui_widgets import (
+    AMBER,
+    AMBER_BG,
+    AMBER_BORDER,
+    BG_APP,
+    BG_CARD,
+    BG_TERM,
+    BLUE,
+    BLUE_BG,
+    BLUE_BORDER,
+    BLUE_HOVER,
+    BORDER_CARD,
+    FG_TERM,
+    GREEN,
+    GREEN_BG,
+    GREEN_BORDER,
+    RED,
+    RED_BG,
+    RED_BORDER,
+    TEXT_MAIN,
+    TEXT_MUTED,
+    MinimalHeader,
+    SlimProgressBar,
+    StatusEmblem,
+    apply_window_icon,
+    configure_industrial_style,
+    make_action_button,
+)
 from .kinematics import (
     FanucConfig,
     KinematicsError,
@@ -27,13 +55,19 @@ from .validation_data import verify_benchmark
 # ------- 常量与字体 -------
 
 WINDOW_TITLE = "FANUC 210F -> 125L .LS 转换工具"
-WINDOW_GEOMETRY = "1080x740"
-WINDOW_MIN_SIZE = (920, 640)
+WINDOW_GEOMETRY = "1020x680"
+WINDOW_MIN_SIZE = (860, 560)
 MODEL_NAMES = ("210F", "125L", "165F", "210F_IC")
 
 FONT_UI = ("Microsoft YaHei UI", 10)
 FONT_UI_BOLD = ("Microsoft YaHei UI", 10, "bold")
 FONT_MONO = ("Consolas", 10)
+
+SHOP_DISPLAY_COLUMNS = ("file", "points", "failed", "warn", "status")
+OUTPUT_HINT_DEFAULT = "输出位置：选择源程序后自动生成"
+
+# 风险等级中文映射
+_RISK_CN = {"NONE": "无", "LOW": "低风险", "MEDIUM": "中风险", "HIGH": "高风险"}
 
 # 实测示例点默认值，打开页签即可直接点算
 PREFILL_INV = {
@@ -75,6 +109,10 @@ def enable_windows_dpi_awareness() -> None:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:  # 状态：旧系统也不支持时静默忽略
             pass
+    try:  # 状态：设置任务栏应用模型 ID
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("pine.fanuc_ls_converter.gui.1")
+    except Exception:  # 状态：旧系统不支持时静默忽略
+        pass
 
 
 def _parse_floats(raw: str, count: int, label: str) -> tuple[float, ...]:
@@ -142,6 +180,20 @@ def _point_summary_line(point: PointReport) -> str:
         line += f" 注释={point.comment}"
     if point.ik_pos_err_mm is not None:  # 状态：带误差时追加 IK 与回代
         line += f" IK={point.ik_pos_err_mm:.4f}mm/RT={point.roundtrip_joint_err_deg or 0.0:.4f}deg"
+    if point.repair_level:  # 状态：自动调整过的点标注修复等级
+        line += f" [{point.repair_level}]"
+    if abs(point.rail_delta_mm) > 1e-6:  # 状态：导轨补偿量非零时展示 GP3 增量
+        line += f" ΔGP3={point.rail_delta_mm:+.3f}mm"
+    if point.repair_pos_shift_mm > 1e-6:  # 状态：保姿态微调位移非零时展示
+        line += f" ΔP={point.repair_pos_shift_mm:.3f}mm"
+    if point.wjnt_patched:  # 状态：L 段奇异点已自动补 WJNT
+        line += " [WJNT]"
+    if point.risk_level != "NONE":  # 状态：非无风险时标注中文风险等级
+        line += f" [{_RISK_CN.get(point.risk_level, point.risk_level)}]"
+    if point.scanner_shift_est_mm > 1e-6:  # 状态：扫描球估算偏移非零时展示
+        line += f" 扫描球≈{point.scanner_shift_est_mm:.1f}mm"
+    if point.shift_direction:  # 状态：展示腕部与扫描球位移方向
+        line += f" ({point.shift_direction})"
     return line
 
 
@@ -149,7 +201,7 @@ def _point_summary_line(point: PointReport) -> str:
 
 
 class ConverterApp:
-    """tkinter 主界面：转换、单点速算与精度自检三个页签。"""
+    """tkinter 主界面：三层渐进式披露（页眉 / 输入与行动 / 结果与技术日志）。"""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -159,12 +211,26 @@ class ConverterApp:
         self._last_report: BatchConversionReport | None = None
         self._last_inverse_text = ""
         self._selftest_ran = False
+        self._icon_photo = None
+        self._all_rows: list[tuple[FileConversionRecord, str, tuple]] = []
+        self._filter_buttons: dict[str, tk.Button] = {}
+        self._active_filter = "all"
+        self._adv_open = False
+        self._log_added = False
+        self._log_user_override = False
+        self._batch_summary_lines: list[tuple[str, str]] = []
+        self._has_results = False
+        self._verdict_bg_widgets: tuple[tk.Widget, ...] = ()
 
         self._init_vars()
         self._configure_window()
         self._build_ui()
         self.update_preset_label()
-        self._write_text(self.detail_text, [("ok", "等待转换：请选择输入路径与输出目录后点击「开始转换」。")])
+        self._apply_mode()
+        self._on_output_var_changed()
+        initial = [("ok", "等待转换：请选择输入路径与输出目录后点击「开始转换」。")]
+        self._batch_summary_lines = initial
+        self._write_text(self.detail_text, initial)
 
     # ------- 变量与窗口初始化 -------
 
@@ -172,11 +238,14 @@ class ConverterApp:
         """集中创建所有 StringVar/BooleanVar/DoubleVar。"""
         self.input_var = tk.StringVar()
         self.output_var = tk.StringVar()
+        self.output_hint_var = tk.StringVar(value=OUTPUT_HINT_DEFAULT)
         self.mode_var = tk.StringVar(value="both")
         self.recursive_var = tk.BooleanVar(value=False)
         self.sync_var = tk.BooleanVar(value=False)
         self.convert_joint_var = tk.BooleanVar(value=False)
         self.preserve_pulses_var = tk.BooleanVar(value=True)
+        self.auto_repair_var = tk.BooleanVar(value=True)
+        self.rail_sign_var = tk.StringVar(value="+1.0")
         self.report_var = tk.BooleanVar(value=True)
         self.source_model_var = tk.StringVar(value="210F")
         self.target_model_var = tk.StringVar(value="125L")
@@ -190,6 +259,15 @@ class ConverterApp:
         self.status_var = tk.StringVar(value="就绪")
         self.progress_var = tk.DoubleVar(value=0.0)
 
+        self.engineer_mode_var = tk.BooleanVar(value=False)
+        self.log_visible_var = tk.BooleanVar(value=False)
+        self.file_list_open_var = tk.BooleanVar(value=False)
+        self.results_visible_var = tk.BooleanVar(value=False)
+        self.strategy_var = tk.StringVar()
+        self.verdict_title_var = tk.StringVar(value="等待开始转换")
+        self.verdict_desc_var = tk.StringVar(value="请选择旧机程序与保存位置，点击「开始转换」。")
+        self.file_verdict_var = tk.StringVar(value="请在上方清单中点击某一行，查看该程序的中文检验结论。")
+
         self.inv_vars: dict[str, tk.StringVar] = {
             key: tk.StringVar(value=PREFILL_INV[key]) for key in ("x", "y", "z", "w", "p", "r")
         }
@@ -201,32 +279,45 @@ class ConverterApp:
     def _configure_window(self) -> None:
         """设置标题、尺寸、主题与全局字体。"""
         self.root.title(WINDOW_TITLE)
-        self.root.geometry(WINDOW_GEOMETRY)
-        self.root.minsize(*WINDOW_MIN_SIZE)
-        style = ttk.Style(self.root)
-        themes = style.theme_names()
-        if "vista" in themes:  # 状态：Win 原生主题优先
-            style.theme_use("vista")
-        elif "clam" in themes:  # 状态：无 vista 时回退 clam
-            style.theme_use("clam")
+        try:  # 状态：按实际 DPI 自适应缩放窗口逻辑尺寸
+            dpi_scale = max(1.0, float(self.root.winfo_fpixels("1i")) / 96.0)
+        except Exception:  # 状态：DPI 查询失败时回退默认缩放
+            dpi_scale = 1.0
+        desired_w = int(1020 * dpi_scale)
+        desired_h = int(680 * dpi_scale)
+        min_w_target = int(860 * dpi_scale)
+        min_h_target = int(560 * dpi_scale)
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        if screen_w > 200 and screen_h > 200:  # 状态：屏幕较小时安全钳制初始窗口尺寸
+            width = min(desired_w, screen_w - 48)
+            height = min(desired_h, screen_h - 68)
+            self.root.minsize(min(min_w_target, screen_w - 60), min(min_h_target, screen_h - 80))
+            self.root.geometry(f"{width}x{height}")
+        else:  # 状态：屏幕尺寸不可用时直接使用缩放后尺寸
+            self.root.minsize(min_w_target, min_h_target)
+            self.root.geometry(f"{desired_w}x{desired_h}")
+        configure_industrial_style(self.root, FONT_UI, FONT_UI_BOLD, FONT_MONO)
+        self._icon_photo = apply_window_icon(self.root)
         self.root.option_add("*Font", FONT_UI)
-        style.configure(".", font=FONT_UI)
-        style.configure("Treeview", font=FONT_UI, rowheight=26)
-        style.configure("Treeview.Heading", font=FONT_UI_BOLD)
-        style.configure("Hint.TLabel", foreground="#666666")
-        style.configure("Mono.TLabel", font=FONT_MONO)
-        style.configure("Primary.TButton", font=FONT_UI_BOLD)
 
     # ------- 界面搭建 -------
 
     def _build_ui(self) -> None:
-        """构建 Notebook 三个页签。"""
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
-        self.tab_convert = ttk.Frame(self.notebook)
-        self.tab_point = ttk.Frame(self.notebook)
-        self.tab_verify = ttk.Frame(self.notebook)
-        self.notebook.add(self.tab_convert, text="LS 批量/单文件转换")
+        """构建极简页眉与 Notebook 三个页签。"""
+        self.header = MinimalHeader(
+            self.root,
+            icon_photo=self._icon_photo,
+            on_toggle_mode=self._toggle_engineer_mode,
+        )
+        self.header.pack(side="top", fill="x")
+
+        self.notebook = ttk.Notebook(self.root, style="Shop.TNotebook")
+        self.notebook.pack(fill="both", expand=True)
+        self.tab_convert = tk.Frame(self.notebook, bg=BG_APP)
+        self.tab_point = tk.Frame(self.notebook, bg=BG_APP)
+        self.tab_verify = tk.Frame(self.notebook, bg=BG_APP)
+        self.notebook.add(self.tab_convert, text="程序转换")
         self.notebook.add(self.tab_point, text="单点正逆解速算")
         self.notebook.add(self.tab_verify, text="模型精度自检")
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
@@ -235,139 +326,488 @@ class ConverterApp:
         self._build_verify_tab()
 
     def _build_convert_tab(self) -> None:
-        """页签一：输入输出、转换设置、操作进度与结果区。"""
-        io_frame = ttk.LabelFrame(self.tab_convert, text="输入与输出")
-        io_frame.pack(fill="x", padx=8, pady=(8, 4))
-        io_frame.columnconfigure(1, weight=1)
-        ttk.Label(io_frame, text="输入路径").grid(row=0, column=0, sticky="w", padx=(8, 4), pady=4)
-        input_entry = ttk.Entry(io_frame, textvariable=self.input_var)
-        input_entry.grid(row=0, column=1, sticky="ew", pady=4)
+        """按三层渐进式披露搭建转换页：输入行动卡、空态提示与结果区。"""
+        self.input_var.trace_add("write", self._on_input_var_changed)
+        self.output_var.trace_add("write", self._on_output_var_changed)
+
+        # ------- 第一层：常驻输入与行动卡片 -------
+        card = tk.Frame(
+            self.tab_convert,
+            bg=BG_CARD,
+            highlightthickness=1,
+            highlightbackground=BORDER_CARD,
+        )
+        card.pack(fill="x", padx=22, pady=(16, 12))
+        inner = tk.Frame(card, bg=BG_CARD)
+        inner.pack(fill="x", padx=18, pady=16)
+
+        row1 = tk.Frame(inner, bg=BG_CARD)
+        row1.pack(fill="x")
+        tk.Label(row1, text="待转换程序", bg=BG_CARD, fg=TEXT_MAIN, font=FONT_UI_BOLD).pack(
+            side="left", padx=(0, 8)
+        )
+        input_entry = ttk.Entry(row1, textvariable=self.input_var)
+        input_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         input_entry.bind("<FocusOut>", self._on_input_committed)
         input_entry.bind("<Return>", self._on_input_committed)
-        ttk.Button(io_frame, text="选择 .LS 文件", command=self._choose_input_file).grid(
-            row=0, column=2, padx=(6, 4), pady=4
+        make_action_button(
+            row1,
+            "选择文件",
+            self._choose_input_file,
+            kind="secondary",
+            font=("Microsoft YaHei UI", 9),
+            padx=12,
+            pady=4,
+        ).pack(side="left", padx=(0, 6))
+        make_action_button(
+            row1,
+            "选择文件夹",
+            self._choose_input_dir,
+            kind="secondary",
+            font=("Microsoft YaHei UI", 9),
+            padx=12,
+            pady=4,
+        ).pack(side="left")
+
+        row2 = tk.Frame(inner, bg=BG_CARD)
+        row2.pack(fill="x", pady=(12, 0))
+        left = tk.Frame(row2, bg=BG_CARD)
+        left.pack(side="left", fill="x", expand=True)
+        checks = tk.Frame(left, bg=BG_CARD)
+        checks.pack(fill="x", anchor="w")
+        ttk.Checkbutton(
+            checks,
+            text="自动修正超限点",
+            variable=self.auto_repair_var,
+            command=self._refresh_strategy_text,
+            style="Card.TCheckbutton",
+        ).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(
+            checks,
+            text="包含子文件夹",
+            variable=self.recursive_var,
+            style="Card.TCheckbutton",
+        ).pack(side="left")
+
+        out_row = tk.Frame(left, bg=BG_CARD)
+        out_row.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            out_row,
+            textvariable=self.output_hint_var,
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+        ).pack(side="left")
+        make_action_button(
+            out_row,
+            "更改...",
+            self._choose_output_dir,
+            kind="ghost",
+            font=("Microsoft YaHei UI", 9),
+            padx=6,
+            pady=1,
+        ).pack(side="left", padx=(6, 0))
+
+        right = tk.Frame(row2, bg=BG_CARD)
+        right.pack(side="right", anchor="n", padx=(12, 0))
+        self.start_button = make_action_button(
+            right,
+            "开始转换",
+            self._on_start_convert,
+            kind="primary",
+            font=FONT_UI_BOLD,
+            padx=22,
+            pady=6,
         )
-        ttk.Button(io_frame, text="选择程序目录", command=self._choose_input_dir).grid(
-            row=0, column=3, padx=(0, 8), pady=4
+        self.start_button.pack(side="right")
+        self.adv_toggle_btn = make_action_button(
+            right,
+            "更多设置",
+            self._toggle_adv_settings,
+            kind="secondary",
+            font=("Microsoft YaHei UI", 9),
+            padx=12,
+            pady=4,
         )
-        ttk.Label(io_frame, text="输出目录").grid(row=1, column=0, sticky="w", padx=(8, 4), pady=4)
-        ttk.Entry(io_frame, textvariable=self.output_var).grid(row=1, column=1, sticky="ew", pady=4)
-        ttk.Button(io_frame, text="选择输出目录", command=self._choose_output_dir).grid(
-            row=1, column=2, columnspan=2, sticky="w", padx=(6, 8), pady=4
+        self.adv_toggle_btn.pack(side="right", padx=(0, 8))
+
+        # ------- 第一点五层：默认折叠的高级设置 -------
+        self.adv_frame = tk.Frame(inner, bg="#F8FAFC")
+        tk.Frame(self.adv_frame, bg=BORDER_CARD, height=1).pack(fill="x")
+        adv_body = tk.Frame(self.adv_frame, bg="#F8FAFC")
+        adv_body.pack(fill="x", padx=14, pady=12)
+
+        adv_out_row = tk.Frame(adv_body, bg="#F8FAFC")
+        adv_out_row.pack(fill="x", pady=(0, 6))
+        tk.Label(adv_out_row, text="输出目录", bg="#F8FAFC", fg=TEXT_MAIN).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Entry(adv_out_row, textvariable=self.output_var).pack(
+            side="left", fill="x", expand=True
         )
 
-        settings = ttk.LabelFrame(self.tab_convert, text="转换设置")
-        settings.pack(fill="x", padx=8, pady=4)
-        mode_row = ttk.Frame(settings)
-        mode_row.pack(fill="x", padx=8, pady=(6, 2))
-        ttk.Label(mode_row, text="输出模式").pack(side="left", padx=(0, 8))
-        ttk.Radiobutton(mode_row, text="同时输出关节角 LS + 125L 笛卡尔 LS", variable=self.mode_var, value="both").pack(
-            side="left", padx=(0, 10)
+        mode_row = tk.Frame(adv_body, bg="#F8FAFC")
+        mode_row.pack(fill="x", pady=4)
+        tk.Label(mode_row, text="输出模式", bg="#F8FAFC", fg=TEXT_MAIN).pack(
+            side="left", padx=(0, 8)
         )
-        ttk.Radiobutton(mode_row, text="仅关节角 LS", variable=self.mode_var, value="joint").pack(
-            side="left", padx=(0, 10)
-        )
-        ttk.Radiobutton(mode_row, text="仅 125L 笛卡尔 LS", variable=self.mode_var, value="cart").pack(side="left")
+        ttk.Radiobutton(
+            mode_row,
+            text="同时输出关节角 LS + 125L 笛卡尔 LS",
+            variable=self.mode_var,
+            value="both",
+            style="Card.TRadiobutton",
+        ).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(
+            mode_row,
+            text="仅关节角 LS",
+            variable=self.mode_var,
+            value="joint",
+            style="Card.TRadiobutton",
+        ).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(
+            mode_row,
+            text="仅 125L 笛卡尔 LS",
+            variable=self.mode_var,
+            value="cart",
+            style="Card.TRadiobutton",
+        ).pack(side="left")
 
-        check_row = ttk.Frame(settings)
-        check_row.pack(fill="x", padx=8, pady=2)
-        ttk.Checkbutton(check_row, text="递归子目录", variable=self.recursive_var).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(check_row, text="同步 FILE_NAME", variable=self.sync_var).pack(side="left", padx=(0, 12))
+        check_row = tk.Frame(adv_body, bg="#F8FAFC")
+        check_row.pack(fill="x", pady=4)
         ttk.Checkbutton(
-            check_row, text="原有关节点也转 125L 笛卡尔", variable=self.convert_joint_var
-        ).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(
-            check_row, text="保脉冲减速比换算(210F→125L)", variable=self.preserve_pulses_var,
+            check_row,
+            text="保脉冲减速比换算(210F->125L)",
+            variable=self.preserve_pulses_var,
             command=self.update_preset_label,
+            style="Subtle.TCheckbutton",
         ).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(check_row, text="写出 CSV/JSON 报告", variable=self.report_var).pack(side="left")
+        ttk.Checkbutton(
+            check_row,
+            text="写出 CSV/JSON 报告",
+            variable=self.report_var,
+            style="Subtle.TCheckbutton",
+        ).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(
+            check_row,
+            text="同步 FILE_NAME",
+            variable=self.sync_var,
+            style="Subtle.TCheckbutton",
+        ).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(
+            check_row,
+            text="原有关节点也转 125L 笛卡尔",
+            variable=self.convert_joint_var,
+            style="Subtle.TCheckbutton",
+        ).pack(side="left")
 
-        model_row = ttk.Frame(settings)
-        model_row.pack(fill="x", padx=8, pady=2)
-        ttk.Label(model_row, text="源机型").pack(side="left", padx=(0, 4))
+        model_row = tk.Frame(adv_body, bg="#F8FAFC")
+        model_row.pack(fill="x", pady=4)
+        tk.Label(model_row, text="源机型", bg="#F8FAFC", fg=TEXT_MAIN).pack(side="left", padx=(0, 4))
         self.source_model_combo = ttk.Combobox(
-            model_row, textvariable=self.source_model_var, values=list(MODEL_NAMES),
-            state="readonly", width=10,
+            model_row,
+            textvariable=self.source_model_var,
+            values=list(MODEL_NAMES),
+            state="readonly",
+            width=9,
         )
         self.source_model_combo.pack(side="left", padx=(0, 12))
         self.source_model_combo.bind("<<ComboboxSelected>>", lambda _e: self.update_preset_label())
-        ttk.Label(model_row, text="目标机型").pack(side="left", padx=(0, 4))
+        tk.Label(model_row, text="目标机型", bg="#F8FAFC", fg=TEXT_MAIN).pack(side="left", padx=(0, 4))
         self.target_model_combo = ttk.Combobox(
-            model_row, textvariable=self.target_model_var, values=list(MODEL_NAMES),
-            state="readonly", width=10,
+            model_row,
+            textvariable=self.target_model_var,
+            values=list(MODEL_NAMES),
+            state="readonly",
+            width=9,
         )
         self.target_model_combo.pack(side="left", padx=(0, 12))
         self.target_model_combo.bind("<<ComboboxSelected>>", lambda _e: self.update_preset_label())
-        ttk.Label(model_row, textvariable=self.preset_label_var, style="Mono.TLabel").pack(side="left")
+        tk.Label(model_row, text="外部导轨方向", bg="#F8FAFC", fg=TEXT_MAIN).pack(
+            side="left", padx=(0, 4)
+        )
+        self.rail_sign_combo = ttk.Combobox(
+            model_row,
+            textvariable=self.rail_sign_var,
+            values=("+1.0", "-1.0"),
+            state="readonly",
+            width=6,
+        )
+        self.rail_sign_combo.pack(side="left", padx=(0, 12))
+        tk.Label(
+            model_row,
+            textvariable=self.preset_label_var,
+            bg="#F8FAFC",
+            fg=TEXT_MUTED,
+            font=FONT_MONO,
+        ).pack(side="left")
 
-        override_row = ttk.Frame(settings)
-        override_row.pack(fill="x", padx=8, pady=2)
-        ttk.Label(override_row, text="连杆覆盖(留空用预设)").pack(side="left", padx=(0, 8))
+        override_row = tk.Frame(adv_body, bg="#F8FAFC")
+        override_row.pack(fill="x", pady=4)
+        tk.Label(override_row, text="连杆覆盖(留空用预设)", bg="#F8FAFC", fg=TEXT_MAIN).pack(
+            side="left", padx=(0, 8)
+        )
         for label, var in (
             ("源 d4", self.source_d4_var),
             ("源 d6", self.source_d6_var),
             ("目标 d4", self.target_d4_var),
             ("目标 d6", self.target_d6_var),
         ):
-            ttk.Label(override_row, text=label).pack(side="left", padx=(0, 2))
+            tk.Label(override_row, text=label, bg="#F8FAFC", fg=TEXT_MAIN).pack(
+                side="left", padx=(0, 2)
+            )
             ttk.Entry(override_row, textvariable=var, width=8).pack(side="left", padx=(0, 10))
 
-        pose_row = ttk.Frame(settings)
-        pose_row.pack(fill="x", padx=8, pady=(2, 6))
-        ttk.Label(pose_row, text="UFRAME").pack(side="left", padx=(0, 2))
+        pose_row = tk.Frame(adv_body, bg="#F8FAFC")
+        pose_row.pack(fill="x", pady=4)
+        tk.Label(pose_row, text="UFRAME", bg="#F8FAFC", fg=TEXT_MAIN).pack(side="left", padx=(0, 2))
         ttk.Entry(pose_row, textvariable=self.uframe_var, width=24).pack(side="left", padx=(0, 10))
-        ttk.Label(pose_row, text="UTOOL").pack(side="left", padx=(0, 2))
+        tk.Label(pose_row, text="UTOOL", bg="#F8FAFC", fg=TEXT_MAIN).pack(side="left", padx=(0, 2))
         ttk.Entry(pose_row, textvariable=self.utool_var, width=24).pack(side="left", padx=(0, 10))
-        ttk.Label(pose_row, text="格式 X,Y,Z,W,P,R；留空默认全 0", style="Hint.TLabel").pack(side="left")
+        tk.Label(
+            pose_row,
+            text="格式 X,Y,Z,W,P,R；留空默认全 0",
+            bg="#F8FAFC",
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left")
 
-        action_row = ttk.Frame(self.tab_convert)
-        action_row.pack(fill="x", padx=8, pady=4)
-        self.start_button = ttk.Button(
-            action_row, text="开始转换", command=self._on_start_convert, style="Primary.TButton"
-        )
-        self.start_button.pack(side="left", padx=(0, 8))
-        self.open_dir_button = ttk.Button(
-            action_row, text="打开输出目录", command=self._open_output_dir, state="disabled"
-        )
-        self.open_dir_button.pack(side="left", padx=(0, 8))
-        self.open_csv_button = ttk.Button(
-            action_row, text="打开 CSV 报告", command=self._open_csv_report, state="disabled"
-        )
-        self.open_csv_button.pack(side="left", padx=(0, 12))
-        self.progress_bar = ttk.Progressbar(
-            action_row, variable=self.progress_var, maximum=100.0, mode="determinate", length=220
-        )
-        self.progress_bar.pack(side="left", padx=(0, 8))
-        ttk.Label(action_row, textvariable=self.status_var).pack(side="left", fill="x", expand=True)
+        tk.Label(
+            adv_body,
+            textvariable=self.strategy_var,
+            bg="#F8FAFC",
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(6, 0))
 
+        self.mode_var.trace_add("write", lambda *_a: self._refresh_strategy_text())
+        self.report_var.trace_add("write", lambda *_a: self._refresh_strategy_text())
+
+        # ------- 临时进度行：仅转换期间出现 -------
+        self.progress_frame = tk.Frame(inner, bg=BG_CARD)
+        self.progress_bar = SlimProgressBar(self.progress_frame, self.progress_var, height=6)
+        self.progress_bar.pack(side="left", fill="x", expand=True)
+        self.rounded_progress = self.progress_bar
+        tk.Label(
+            self.progress_frame,
+            textvariable=self.status_var,
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 9),
+            anchor="e",
+        ).pack(side="right", padx=(10, 0))
+
+        # ------- 空态提示：首次转换前仅显示一句平静提示 -------
+        self.empty_hint_frame = tk.Frame(self.tab_convert, bg=BG_APP)
+        tk.Label(
+            self.empty_hint_frame,
+            text="选择 .LS 文件或文件夹后，点击「开始转换」",
+            bg=BG_APP,
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 10),
+        ).pack(expand=True)
+
+        # ------- 第二层：转换后的精简结果区 -------
         self.results_pane = ttk.PanedWindow(self.tab_convert, orient="vertical")
-        self.results_pane.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        self.result_card = tk.Frame(
+            self.results_pane,
+            bg=BG_CARD,
+            highlightthickness=1,
+            highlightbackground=BORDER_CARD,
+        )
+        self._table_card = self.result_card
+        self.results_pane.add(self.result_card, weight=3)
 
-        tree_frame = ttk.Frame(self.results_pane)
+        self.verdict_box = tk.Frame(
+            self.result_card,
+            bg=GREEN_BG,
+            highlightthickness=1,
+            highlightbackground=GREEN_BORDER,
+        )
+        self.verdict_box.pack(fill="x", padx=16, pady=(14, 10))
+        self.verdict_emblem = StatusEmblem(self.verdict_box, size=26)
+        self.verdict_emblem.pack(side="left", padx=(12, 10), pady=10)
+
+        verdict_text_col = tk.Frame(self.verdict_box, bg=GREEN_BG)
+        verdict_text_col.pack(side="left", fill="x", expand=True, pady=10)
+        self._verdict_title_label = tk.Label(
+            verdict_text_col,
+            textvariable=self.verdict_title_var,
+            bg=GREEN_BG,
+            fg=TEXT_MAIN,
+            font=("Microsoft YaHei UI", 11, "bold"),
+            anchor="w",
+        )
+        self._verdict_title_label.pack(fill="x")
+        self._verdict_desc_label = tk.Label(
+            verdict_text_col,
+            textvariable=self.verdict_desc_var,
+            bg=GREEN_BG,
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+            justify="left",
+        )
+        self._verdict_desc_label.pack(fill="x")
+
+        verdict_actions = tk.Frame(self.verdict_box, bg=GREEN_BG)
+        verdict_actions.pack(side="right", padx=(8, 12), pady=10)
+        self.open_dir_button = make_action_button(
+            verdict_actions,
+            "打开输出文件夹",
+            self._open_output_dir,
+            kind="primary",
+            font=("Microsoft YaHei UI", 9),
+            padx=14,
+            pady=5,
+        )
+        self.open_dir_button.configure(state="disabled")
+        self.open_dir_button.pack(side="left", padx=(0, 8))
+        self.open_csv_button = make_action_button(
+            verdict_actions,
+            "CSV 报告",
+            self._open_csv_report,
+            kind="secondary",
+            font=("Microsoft YaHei UI", 9),
+            padx=12,
+            pady=5,
+        )
+        self.open_csv_button.configure(state="disabled")
+        self.open_csv_button.pack(side="left")
+        self._verdict_bg_widgets = (
+            verdict_text_col,
+            self._verdict_title_label,
+            self._verdict_desc_label,
+            verdict_actions,
+        )
+
+        self.disclosure_bar = tk.Frame(self.result_card, bg=BG_CARD)
+        self.disclosure_bar.pack(fill="x", padx=14, pady=(2, 8))
+        self.toggle_list_btn = make_action_button(
+            self.disclosure_bar,
+            "查看文件清单 (0)",
+            self._toggle_file_list,
+            kind="ghost",
+            font=("Microsoft YaHei UI", 9),
+            padx=8,
+            pady=3,
+        )
+        self.toggle_list_btn.pack(side="left")
+
+        self.filter_bar = tk.Frame(self.disclosure_bar, bg=BG_CARD)
+        filter_defs = (
+            ("all", "全部"),
+            ("fail", "仅看失败"),
+            ("warn", "仅看需留意"),
+            ("ok", "仅看通过"),
+        )
+        for key, text in filter_defs:
+            btn = make_action_button(
+                self.filter_bar,
+                text,
+                lambda k=key: self._on_filter_click(k),
+                kind="secondary",
+                font=("Microsoft YaHei UI", 9),
+                padx=8,
+                pady=2,
+            )
+            btn.pack(side="left", padx=(0, 4))
+            self._filter_buttons[key] = btn
+
+        self.toggle_log_btn = make_action_button(
+            self.disclosure_bar,
+            "查看技术日志",
+            self._toggle_log_drawer,
+            kind="ghost",
+            font=("Microsoft YaHei UI", 9),
+            padx=8,
+            pady=3,
+        )
+        self.toggle_log_btn.pack(side="right")
+
+        # ------- 第二层乙：可折叠文件清单 -------
+        self.table_body = tk.Frame(self.result_card, bg=BG_CARD)
+        tree_frame = tk.Frame(self.table_body, bg=BG_CARD)
+        tree_frame.pack(fill="both", expand=True, padx=14, pady=(4, 4))
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
-        self.tree = ttk.Treeview(tree_frame, columns=TREE_COLUMNS, show="headings", selectmode="browse", height=7)
+        self.tree = ttk.Treeview(
+            tree_frame, columns=TREE_COLUMNS, show="headings", selectmode="browse", height=2
+        )
         for col, heading, width, anchor in TREE_HEADINGS:
             self.tree.heading(col, text=heading)
             self.tree.column(col, width=width, anchor=anchor, stretch=True)
+        self.tree.configure(displaycolumns=SHOP_DISPLAY_COLUMNS)
+        self.tree.tag_configure("row_ok_even", background="#FFFFFF", foreground=TEXT_MAIN)
+        self.tree.tag_configure("row_ok_odd", background="#F8FAFC", foreground=TEXT_MAIN)
+        self.tree.tag_configure("row_warn", background="#FFFBEB", foreground="#92400E")
+        self.tree.tag_configure("row_fail", background="#FEF2F2", foreground="#991B1B")
         y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
-        x_scroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self._x_scroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=self._x_scroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         y_scroll.grid(row=0, column=1, sticky="ns")
-        x_scroll.grid(row=1, column=0, sticky="ew")
+        if bool(self.engineer_mode_var.get()):  # 状态：仅工程师模式显示横向滚动条
+            self._x_scroll.grid(row=1, column=0, sticky="ew")
+        else:
+            self._x_scroll.grid_remove()
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
-        detail_frame = ttk.Frame(self.results_pane)
-        ttk.Label(detail_frame, text="明细 / 告警 / 日志（点击上方表格行查看该文件详情）").pack(
-            anchor="w", padx=2, pady=(2, 2)
+        self.file_verdict_frame = tk.Frame(
+            self.table_body,
+            bg=BLUE_BG,
+            highlightthickness=1,
+            highlightbackground=BLUE_BORDER,
         )
-        self.detail_text = scrolledtext.ScrolledText(detail_frame, height=10, font=FONT_MONO, wrap="word")
+        self.file_verdict_frame.pack(fill="x", padx=14, pady=(0, 12))
+        self.file_verdict_label = tk.Label(
+            self.file_verdict_frame,
+            textvariable=self.file_verdict_var,
+            bg=BLUE_BG,
+            fg=TEXT_MAIN,
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=900,
+        )
+        self.file_verdict_label.pack(side="left", fill="x", expand=True, padx=10, pady=6)
+
+        # ------- 第三层：可折叠技术日志抽屉 -------
+        self.detail_pane = tk.Frame(self.results_pane, bg=BG_TERM)
+        log_header = tk.Frame(self.detail_pane, bg="#1E293B")
+        log_header.pack(fill="x")
+        tk.Label(
+            log_header,
+            text="技术日志（供工程师核查关节角、IK/回代误差与原始告警）",
+            bg="#1E293B",
+            fg="#E2E8F0",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            anchor="w",
+        ).pack(side="left", padx=10, pady=6)
+        for text, command in (
+            ("收起日志", self._toggle_log_drawer),
+            ("导出 .log", self._export_logs),
+            ("复制全部日志", self._copy_detail_logs),
+            ("显示汇总日志", self._show_summary_log),
+        ):
+            make_action_button(
+                log_header,
+                text,
+                command,
+                kind="dark",
+                font=("Microsoft YaHei UI", 8, "bold"),
+                padx=8,
+                pady=2,
+            ).pack(side="right", padx=(0, 6), pady=4)
+        self.detail_text = scrolledtext.ScrolledText(
+            self.detail_pane, height=4, font=FONT_MONO, wrap="word"
+        )
         self.detail_text.pack(fill="both", expand=True)
         self._init_text_tags(self.detail_text)
-
-        self.results_pane.add(tree_frame, weight=3)
-        self.results_pane.add(detail_frame, weight=2)
+        self._sync_results_visibility()
 
     def _build_point_tab(self) -> None:
         """页签二：左栏逆解转 125L，右栏正解对比。"""
@@ -375,74 +815,130 @@ class ConverterApp:
         self.tab_point.columnconfigure(1, weight=1)
         self.tab_point.rowconfigure(0, weight=1)
 
-        left = ttk.LabelFrame(self.tab_point, text="笛卡尔 -> 关节角 & 125L")
-        left.grid(row=0, column=0, sticky="nsew", padx=(8, 4), pady=8)
-        left.rowconfigure(5, weight=1)
+        left = tk.Frame(
+            self.tab_point,
+            bg=BG_CARD,
+            highlightthickness=1,
+            highlightbackground=BORDER_CARD,
+        )
+        left.grid(row=0, column=0, sticky="nsew", padx=(22, 6), pady=16)
         left.columnconfigure(1, weight=1)
         left.columnconfigure(3, weight=1)
+        tk.Label(
+            left,
+            text="笛卡尔 -> 关节角 & 125L",
+            bg=BG_CARD,
+            fg=TEXT_MAIN,
+            font=FONT_UI_BOLD,
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=4, sticky="ew", padx=18, pady=(16, 8))
         inv_labels = (("X", "x"), ("Y", "y"), ("Z", "z"), ("W", "w"), ("P", "p"), ("R", "r"))
         for idx, (label, key) in enumerate(inv_labels):
-            row = idx // 2
+            row = 1 + idx // 2
             col = (idx % 2) * 2
-            ttk.Label(left, text=label).grid(row=row, column=col, sticky="e", padx=(8, 2), pady=4)
-            ttk.Entry(left, textvariable=self.inv_vars[key], width=14).grid(
-                row=row, column=col + 1, sticky="w", padx=(0, 8), pady=4
+            tk.Label(left, text=label, bg=BG_CARD, fg=TEXT_MAIN).grid(
+                row=row, column=col, sticky="e", padx=(12, 2), pady=4
             )
-        ttk.Label(left, text="CONFIG").grid(row=3, column=0, sticky="e", padx=(8, 2), pady=4)
+            ttk.Entry(left, textvariable=self.inv_vars[key], width=14).grid(
+                row=row, column=col + 1, sticky="w", padx=(0, 10), pady=4
+            )
+        tk.Label(left, text="CONFIG", bg=BG_CARD, fg=TEXT_MAIN).grid(
+            row=4, column=0, sticky="e", padx=(12, 2), pady=4
+        )
         ttk.Entry(left, textvariable=self.inv_config_var).grid(
-            row=3, column=1, columnspan=3, sticky="ew", padx=(0, 8), pady=4
+            row=4, column=1, columnspan=3, sticky="ew", padx=(0, 10), pady=4
         )
-        ttk.Button(left, text="逆解并转 125L", command=self._on_inverse_click).grid(
-            row=4, column=0, columnspan=4, sticky="ew", padx=8, pady=(4, 6)
-        )
+        make_action_button(
+            left,
+            "逆解并转 125L",
+            self._on_inverse_click,
+            kind="primary",
+            font=FONT_UI_BOLD,
+        ).grid(row=5, column=0, columnspan=4, sticky="ew", padx=14, pady=(8, 6))
+        left.rowconfigure(6, weight=1)
         self.inv_text = scrolledtext.ScrolledText(left, height=16, font=FONT_MONO, wrap="word")
-        self.inv_text.grid(row=5, column=0, columnspan=4, sticky="nsew", padx=8, pady=(0, 4))
+        self.inv_text.grid(row=6, column=0, columnspan=4, sticky="nsew", padx=14, pady=(0, 6))
         self._init_text_tags(self.inv_text)
-        ttk.Button(left, text="复制结果", command=self._copy_inverse_result).grid(
-            row=6, column=0, columnspan=4, sticky="e", padx=8, pady=(0, 8)
+        make_action_button(left, "复制结果", self._copy_inverse_result, padx=10, pady=3).grid(
+            row=7, column=0, columnspan=4, sticky="e", padx=14, pady=(0, 12)
         )
 
-        right = ttk.LabelFrame(self.tab_point, text="关节角 -> 210F & 125L 正解对比")
-        right.grid(row=0, column=1, sticky="nsew", padx=(4, 8), pady=8)
-        right.rowconfigure(4, weight=1)
+        right = tk.Frame(
+            self.tab_point,
+            bg=BG_CARD,
+            highlightthickness=1,
+            highlightbackground=BORDER_CARD,
+        )
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 22), pady=16)
         right.columnconfigure(1, weight=1)
         right.columnconfigure(3, weight=1)
+        tk.Label(
+            right,
+            text="关节角 -> 210F & 125L 正解对比",
+            bg=BG_CARD,
+            fg=TEXT_MAIN,
+            font=FONT_UI_BOLD,
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=4, sticky="ew", padx=18, pady=(16, 8))
         for idx, var in enumerate(self.fk_vars):
-            row = idx // 2
+            row = 1 + idx // 2
             col = (idx % 2) * 2
-            ttk.Label(right, text=f"J{idx + 1}").grid(row=row, column=col, sticky="e", padx=(8, 2), pady=4)
-            ttk.Entry(right, textvariable=var, width=14).grid(
-                row=row, column=col + 1, sticky="w", padx=(0, 8), pady=4
+            tk.Label(right, text=f"J{idx + 1}", bg=BG_CARD, fg=TEXT_MAIN).grid(
+                row=row, column=col, sticky="e", padx=(12, 2), pady=4
             )
-        ttk.Button(right, text="计算正解对比", command=self._on_forward_click).grid(
-            row=3, column=0, columnspan=4, sticky="ew", padx=8, pady=(4, 6)
-        )
+            ttk.Entry(right, textvariable=var, width=14).grid(
+                row=row, column=col + 1, sticky="w", padx=(0, 10), pady=4
+            )
+        make_action_button(
+            right,
+            "计算正解对比",
+            self._on_forward_click,
+            kind="primary",
+            font=FONT_UI_BOLD,
+        ).grid(row=4, column=0, columnspan=4, sticky="ew", padx=14, pady=(8, 6))
+        right.rowconfigure(5, weight=1)
         self.fk_text = scrolledtext.ScrolledText(right, height=16, font=FONT_MONO, wrap="word")
-        self.fk_text.grid(row=4, column=0, columnspan=4, sticky="nsew", padx=8, pady=(0, 8))
+        self.fk_text.grid(row=5, column=0, columnspan=4, sticky="nsew", padx=14, pady=(0, 14))
         self._init_text_tags(self.fk_text)
 
     def _build_verify_tab(self) -> None:
         """页签三：基准点精度自检。"""
-        top = ttk.Frame(self.tab_verify)
-        top.pack(fill="x", padx=8, pady=(8, 4))
-        ttk.Button(top, text="运行精度自检", command=self._on_verify_click).pack(side="left", padx=(0, 10))
-        ttk.Label(
+        top = tk.Frame(self.tab_verify, bg=BG_APP)
+        top.pack(fill="x", padx=22, pady=(16, 8))
+        make_action_button(
+            top,
+            "运行精度自检",
+            self._on_verify_click,
+            kind="primary",
+            font=FONT_UI_BOLD,
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
             top,
             text="校验 12 组 210F 实测点、4 组 125L 仿真点与 8 组新真机 125L 实测点，切换本页首次自动运行",
-            style="Hint.TLabel",
+            bg=BG_APP,
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 9),
         ).pack(side="left")
         self.verify_text = scrolledtext.ScrolledText(self.tab_verify, font=FONT_MONO, wrap="none")
-        self.verify_text.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.verify_text.pack(fill="both", expand=True, padx=22, pady=(0, 16))
         self._init_text_tags(self.verify_text)
 
     # ------- 文本控件辅助 -------
 
     @staticmethod
     def _init_text_tags(widget: tk.Text) -> None:
-        """为日志文本控件注册 ok/warn/err 配色标签。"""
-        widget.tag_configure("ok", foreground="#1a7f37")
-        widget.tag_configure("warn", foreground="#b26a00")
-        widget.tag_configure("err", foreground="#c62828")
+        """为日志文本控件设置暗色终端主题并注册 ok/warn/err 配色标签。"""
+        widget.configure(
+            bg=BG_TERM,
+            fg=FG_TERM,
+            insertbackground="#F5B800",
+            relief="flat",
+            padx=10,
+            pady=8,
+        )
+        widget.tag_configure("ok", foreground="#86EFAC")
+        widget.tag_configure("warn", foreground="#FBBF24")
+        widget.tag_configure("err", foreground="#F87171")
 
     @staticmethod
     def _write_text(widget: tk.Text, lines: list[tuple[str, str]]) -> None:
@@ -456,6 +952,211 @@ class ConverterApp:
     def _show_detail(self, lines: list[tuple[str, str]]) -> None:
         """刷新页签一的明细框。"""
         self._write_text(self.detail_text, lines)
+
+    # ------- 模式切换与折叠抽屉 -------
+
+    def _sync_results_visibility(self) -> None:
+        """同步结果区与空态提示的显隐。"""
+        show_results = bool(self._has_results) or bool(self.engineer_mode_var.get())
+        if show_results:
+            self.results_visible_var.set(True)
+            if self.empty_hint_frame.winfo_manager():
+                self.empty_hint_frame.pack_forget()
+            if not self.results_pane.winfo_manager():
+                self.results_pane.pack(fill="both", expand=True, padx=22, pady=(0, 12))
+        else:
+            self.results_visible_var.set(False)
+            if self.results_pane.winfo_manager():
+                self.results_pane.pack_forget()
+            if not self.empty_hint_frame.winfo_manager():
+                self.empty_hint_frame.pack(fill="both", expand=True, padx=22, pady=(0, 12))
+        self._refresh_results_pane_fill()
+
+    def _refresh_results_pane_fill(self) -> None:
+        """表格与技术日志均折叠时让结果卡片紧贴内容高度。"""
+        if self.results_pane.winfo_manager():
+            expand_needed = bool(self.file_list_open_var.get()) or bool(self.log_visible_var.get())
+            self.results_pane.pack_configure(
+                fill="both" if expand_needed else "x", expand=expand_needed
+            )
+
+    def _toggle_engineer_mode(self) -> None:
+        """切换现场简洁模式与工程师诊断模式。"""
+        enabled = not bool(self.engineer_mode_var.get())
+        self.engineer_mode_var.set(enabled)
+        self._apply_mode()
+
+    def _apply_mode(self) -> None:
+        """按当前模式显示或隐藏高级页签、误差列与技术日志抽屉。"""
+        enabled = bool(self.engineer_mode_var.get())
+        try:  # 状态：现场模式隐藏单页签栏，工程师模式恢复标准页签
+            self.notebook.configure(style="TNotebook" if enabled else "Shop.TNotebook")
+        except tk.TclError:
+            pass
+        if enabled:  # 状态：工程师模式恢复全部页签与误差列
+            for tab, text in ((self.tab_point, "单点正逆解速算"), (self.tab_verify, "模型精度自检")):
+                try:
+                    self.notebook.add(tab, text=text)
+                except tk.TclError:  # 状态：页签已存在时忽略重复添加
+                    pass
+                try:
+                    self.notebook.tab(tab, state="normal")
+                except tk.TclError:  # 状态：旧版 Tk 不支持页签状态时忽略
+                    pass
+            self.tree.configure(displaycolumns=TREE_COLUMNS)
+            if hasattr(self, "_x_scroll"):
+                self._x_scroll.grid()
+            self._set_log_visible(True)
+        else:  # 状态：现场模式仅保留转换页签与关键列
+            self._set_log_visible(bool(self._log_user_override) and bool(self.log_visible_var.get()))
+            try:
+                if self.notebook.select() in (str(self.tab_point), str(self.tab_verify)):
+                    self.notebook.select(self.tab_convert)
+                self.notebook.hide(self.tab_point)
+                self.notebook.hide(self.tab_verify)
+            except tk.TclError:  # 状态：页签已隐藏时忽略
+                pass
+            self.tree.configure(displaycolumns=SHOP_DISPLAY_COLUMNS)
+            if hasattr(self, "_x_scroll"):
+                self._x_scroll.grid_remove()
+            if not self._log_user_override:
+                self._set_log_visible(False)
+        self.header.set_engineer_mode(enabled)
+        self._sync_results_visibility()
+
+    def _set_log_visible(self, visible: bool) -> None:
+        """添加或移除底部技术日志抽屉。"""
+        self.log_visible_var.set(bool(visible))
+        if visible:
+            if not self._log_added:
+                try:
+                    self.results_pane.add(self.detail_pane, weight=3)
+                    self._log_added = True
+                    try:
+                        self.results_pane.pane(self.result_card, weight=3)
+                    except Exception:  # 状态：旧版 Tk 不支持修改窗格权重时忽略
+                        pass
+                except tk.TclError:  # 状态：重复添加时忽略
+                    self._log_added = False
+                self._schedule_sash_position()
+        else:
+            if self._log_added:
+                try:
+                    self.results_pane.forget(self.detail_pane)
+                except tk.TclError:  # 状态：已移除时忽略
+                    pass
+                self._log_added = False
+        if hasattr(self, "toggle_log_btn"):  # 状态：同步按钮文案
+            self.toggle_log_btn.configure(text="收起技术日志" if visible else "查看技术日志")
+        self._refresh_results_pane_fill()
+
+    def _schedule_sash_position(self) -> None:
+        """窗口空闲时把上下窗格分隔条定位到约 48% 处。"""
+        def _place_sash() -> None:
+            try:
+                self.results_pane.update_idletasks()
+                total = self.results_pane.winfo_height()
+                if total > 160:
+                    self.results_pane.sashpos(0, int(total * 0.55))
+            except Exception:  # 状态：窗格未布局或 sash 不可用时忽略
+                pass
+
+        try:
+            self.root.after_idle(_place_sash)
+            self.root.after(20, _place_sash)
+        except Exception:  # 状态：主循环未就绪时忽略
+            pass
+
+    def _toggle_log_drawer(self) -> None:
+        """用户主动展开或折叠技术日志抽屉。"""
+        self._log_user_override = True
+        self._set_log_visible(not bool(self.log_visible_var.get()))
+
+    def _toggle_adv_settings(self) -> None:
+        """展开或折叠高级参数设置区。"""
+        self._adv_open = not self._adv_open
+        if self._adv_open:
+            pady = (12, 0)
+            if self.progress_frame.winfo_manager():
+                self.adv_frame.pack(fill="x", pady=pady, before=self.progress_frame)
+            else:
+                self.adv_frame.pack(fill="x", pady=pady)
+            self.adv_toggle_btn.configure(text="收起设置")
+        else:
+            self.adv_frame.pack_forget()
+            self.adv_toggle_btn.configure(text="更多设置")
+
+    def _show_progress_frame(self) -> None:
+        """转换开始时在行动卡片内显示进度行。"""
+        if not self.progress_frame.winfo_manager():
+            if self.adv_frame.winfo_manager():
+                self.progress_frame.pack(fill="x", pady=(12, 0), after=self.adv_frame)
+            else:
+                self.progress_frame.pack(fill="x", pady=(12, 0))
+
+    def _hide_progress_frame(self) -> None:
+        """转换结束时收起进度行。"""
+        if self.progress_frame.winfo_manager():
+            self.progress_frame.pack_forget()
+
+    def _show_summary_log(self) -> None:
+        """恢复显示最近一次批量转换汇总日志。"""
+        lines = self._batch_summary_lines or [
+            ("ok", "等待转换：请选择输入路径与输出目录后点击「开始转换」。")
+        ]
+        self._show_detail(lines)
+
+    def _copy_detail_logs(self) -> None:
+        """复制技术日志框内全部文本到剪贴板。"""
+        text = self.detail_text.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    def _export_logs(self) -> None:
+        """把当前技术日志导出为 .log 文本文件。"""
+        target = filedialog.asksaveasfilename(
+            title="导出技术日志",
+            defaultextension=".log",
+            filetypes=[("日志文件", "*.log"), ("所有文件", "*.*")],
+        )
+        if not target:  # 状态：取消导出不改动文件
+            return
+        try:
+            Path(target).write_text(self.detail_text.get("1.0", "end-1c"), encoding="utf-8")
+        except OSError as exc:  # 状态：写入失败弹窗提示
+            messagebox.showerror("导出失败", str(exc))
+
+    # ------- 输入联动与策略摘要 -------
+
+    def _on_input_var_changed(self, *_args: object) -> None:
+        """输入路径变化时保持界面状态同步。"""
+        if self._converting:  # 状态：转换中不打断流程提示
+            return
+
+    def _on_output_var_changed(self, *_args: object) -> None:
+        """输出路径变化时刷新顶部轻量输出位置提示。"""
+        raw = self.output_var.get().strip()
+        if not raw:
+            self.output_hint_var.set(OUTPUT_HINT_DEFAULT)
+            return
+        short_path = raw if len(raw) <= 56 else "..." + raw[-53:]
+        self.output_hint_var.set("输出位置：" + short_path)
+
+    def _refresh_strategy_text(self) -> None:
+        """刷新高级设置底部的转换策略摘要文字。"""
+        src_name = self.source_model_var.get().strip() or "210F"
+        dst_name = self.target_model_var.get().strip() or "125L"
+        pulse_text = "保脉冲换算开启" if self.preserve_pulses_var.get() else "保脉冲换算关闭"
+        mode_map = {"both": "同时输出两种 LS", "joint": "仅输出关节角 LS", "cart": "仅输出 125L 笛卡尔 LS"}
+        mode_text = mode_map.get(self.mode_var.get(), "同时输出两种 LS")
+        report_text = "自动输出汇总表" if self.report_var.get() else "不输出汇总表"
+        repair_text = (
+            "自动调整超限点(L1/L2)开启" if self.auto_repair_var.get() else "自动调整超限点关闭"
+        )
+        self.strategy_var.set(
+            f"当前转换策略：{src_name} >> {dst_name}  |  {pulse_text}  |  {mode_text}"
+            f"  |  {report_text}  |  {repair_text}"
+        )
 
     # ------- 路径选择与预填 -------
 
@@ -516,9 +1217,10 @@ class ConverterApp:
     # ------- 设置与同步构建 ConvertOptions -------
 
     def update_preset_label(self) -> None:
-        """刷新机型预设连杆值显示。"""
+        """刷新机型预设连杆值显示与策略摘要。"""
         src_name = self.source_model_var.get().strip() or "210F"
         dst_name = self.target_model_var.get().strip() or "125L"
+        self._refresh_strategy_text()
         try:
             src_model = get_model(src_name)
             dst_model = get_model(dst_name)
@@ -541,6 +1243,10 @@ class ConverterApp:
             get_model(target_model)
         except KinematicsError as exc:
             raise ValueError(str(exc)) from exc
+        try:
+            rail_sign = float(self.rail_sign_var.get() or 1.0)
+        except ValueError as exc:
+            raise ValueError(f"外部导轨方向必须是数字: {self.rail_sign_var.get()!r}") from exc
         return ConvertOptions(
             source_model=source_model,
             target_model=target_model,
@@ -552,6 +1258,8 @@ class ConverterApp:
             utool_xyzwpr=_parse_optional_pose(self.utool_var.get(), "UTOOL"),
             convert_existing_joint_in_target=bool(self.convert_joint_var.get()),
             preserve_pulses=bool(self.preserve_pulses_var.get()),
+            auto_repair_limits=bool(self.auto_repair_var.get()),
+            rail_axis_sign=rail_sign,
             sync_filename=bool(self.sync_var.get()),
         )
 
@@ -603,8 +1311,12 @@ class ConverterApp:
         self.open_dir_button.configure(state="disabled")
         self.open_csv_button.configure(state="disabled")
         self.progress_var.set(0.0)
+        self.progress_bar.set_tone("running")
         self.status_var.set("正在准备转换...")
+        self._show_progress_frame()
         self._clear_results()
+        self._has_results = False
+        self._sync_results_visibility()
         self._show_detail([("ok", f"开始转换: {src_path} -> {out_dir}")])
         worker = threading.Thread(
             target=self._convert_worker,
@@ -656,6 +1368,7 @@ class ConverterApp:
         self._last_report = report
         self.start_button.configure(state="normal")
         self.progress_var.set(100.0)
+        self._hide_progress_frame()
         self._populate_report(report)
         failed_total = report.total_failed + report.total_errors
         self.status_var.set(
@@ -672,38 +1385,74 @@ class ConverterApp:
         self._converting = False
         self.start_button.configure(state="normal")
         self.progress_var.set(0.0)
+        self.progress_bar.set_tone("fail")
+        self._hide_progress_frame()
         self.status_var.set("转换失败")
         self._show_detail([("err", f"转换失败: {message}")])
         messagebox.showerror("转换失败", message)
 
+    def _row_counts(self) -> tuple[int, int, int, int]:
+        """统计通过、需留意、失败与总文件数。"""
+        pass_files = sum(1 for _rec, key, _values in self._all_rows if key == "ok")
+        warn_files = sum(1 for _rec, key, _values in self._all_rows if key == "warn")
+        fail_files = sum(1 for _rec, key, _values in self._all_rows if key == "fail")
+        return pass_files, warn_files, fail_files, len(self._all_rows)
+
     def _populate_report(self, report: BatchConversionReport) -> None:
-        """填充文件汇总表与默认汇总日志。"""
+        """填充文件汇总表、精简结论横幅与默认汇总日志。"""
         self._clear_results()
+        self._all_rows = []
         for rec in report.files:
             res = rec.result
             if res.failed_count > 0 or res.errors:  # 状态：存在失败点标红状态
                 status = "失败"
+                key = "fail"
+            elif res.risk_high_count > 0:  # 状态：无失败但含高风险点标黄状态
+                status = "含高风险"
+                key = "warn"
+            elif res.repaired_l1_count + res.repaired_l2_count + res.wjnt_patched_count > 0:  # 状态：已自动修正标黄状态
+                status = "已自动修正"
+                key = "warn"
             elif res.warnings:  # 状态：仅告警标黄状态
-                status = "告警"
+                status = "需留意"
+                key = "warn"
             else:
-                status = "正常"
-            iid = self.tree.insert(
-                "",
-                "end",
-                values=(
-                    rec.relative_path,
-                    res.prog_name,
-                    res.point_count,
-                    res.converted_count,
-                    res.kept_count,
-                    res.failed_count,
-                    f"{res.max_ik_pos_err_mm:.4f}",
-                    f"{res.max_roundtrip_joint_err_deg:.4f}",
-                    len(res.warnings),
-                    status,
-                ),
+                status = "通过"
+                key = "ok"
+            values = (
+                rec.relative_path,
+                res.prog_name,
+                res.point_count,
+                res.converted_count,
+                res.kept_count,
+                res.failed_count,
+                f"{res.max_ik_pos_err_mm:.4f}",
+                f"{res.max_roundtrip_joint_err_deg:.4f}",
+                len(res.warnings),
+                status,
             )
-            self._records[iid] = rec
+            self._all_rows.append((rec, key, values))
+
+        self._active_filter = "all"
+        self._apply_filter("all")
+        self._update_dashboard(report)
+        self._has_results = True
+        self._sync_results_visibility()
+
+        pass_files, warn_files, fail_files, _total = self._row_counts()
+        repaired_total = report.total_repaired_l1 + report.total_repaired_l2
+        # 状态：完全无失败无告警无修正时保持文件清单折叠，否则自动展开
+        if (
+            fail_files == 0
+            and warn_files == 0
+            and repaired_total == 0
+            and report.total_risk_high == 0
+            and report.total_wjnt_patched == 0
+            and not bool(self.engineer_mode_var.get())
+        ):
+            self._set_file_list_open(False)
+        else:
+            self._set_file_list_open(True)
 
         lines: list[tuple[str, str]] = [
             ("ok", "=== 本次转换汇总 ==="),
@@ -711,6 +1460,17 @@ class ConverterApp:
             ("ok", f"输出目录: {report.output_dir}"),
             ("ok", f"目标机型: {report.target_model}"),
             ("ok", f"保脉冲换算: {'开启' if report.preserve_pulses else '关闭'}"),
+            ("ok", f"超限自动调整: {'开启' if report.auto_repair_limits else '关闭'}"),
+            (
+                "ok",
+                f"自动调整点数: L1 无损 {report.total_repaired_l1} | L2 微调 {report.total_repaired_l2}",
+            ),
+            ("ok", f"WJNT 奇异点修复: {report.total_wjnt_patched} 行"),
+            (
+                "warn" if report.total_risk_high > 0 else "ok",
+                f"风险分级点数(腕部/扫描球): 高风险 {report.total_risk_high} | "
+                f"中风险 {report.total_risk_medium} | 低风险 {report.total_risk_low}",
+            ),
             ("ok", f"处理文件数: {report.total_files} | 跳过日志数: {len(report.skipped_files)}"),
             (
                 "ok",
@@ -724,6 +1484,16 @@ class ConverterApp:
             ),
             ("ok", f"告警条数: {report.total_warnings} | 错误条数: {report.total_errors}"),
         ]
+        if report.total_risk_high > 0:  # 状态：逐文件输出高风险点号列表供现场核对
+            for rec in report.files:
+                if rec.result.high_risk_points:
+                    lines.append(
+                        (
+                            "warn",
+                            f"  高风险点 [{rec.relative_path}]: "
+                            + ", ".join(f"P[{i}]" for i in rec.result.high_risk_points),
+                        )
+                    )
         if report.report_json is not None:  # 状态：报告路径存在才显示
             lines.append(("ok", f"JSON 报告: {report.report_json}"))
         if report.report_csv is not None:
@@ -746,10 +1516,167 @@ class ConverterApp:
                     lines.append(("err", f"  [{rec.relative_path}] {msg}"))
         else:
             lines.append(("ok", "无错误"))
+        self._batch_summary_lines = lines
         self._show_detail(lines)
 
+    def _update_dashboard(self, report: BatchConversionReport) -> None:
+        """刷新中文结论横幅配色与文案。"""
+        pass_files, warn_files, fail_files, total_files = self._row_counts()
+        repaired_total = report.total_repaired_l1 + report.total_repaired_l2
+        self._update_filter_button_texts()
+
+        if total_files == 0:  # 状态：未发现可转换文件
+            state = "warn"
+            bg, border = AMBER_BG, AMBER_BORDER
+            self.verdict_title_var.set("未发现可转换程序")
+            self.verdict_desc_var.set("目录内没有可处理的 .LS 程序，请确认输入路径与子文件夹选项。")
+            self.progress_bar.set_tone("warn")
+        elif fail_files > 0:  # 状态：存在失败程序禁止上机
+            state = "fail"
+            bg, border = RED_BG, RED_BORDER
+            self.verdict_title_var.set(
+                f"转换未全部通过：{fail_files} 份程序存在失败点位，禁止拷贝上机"
+            )
+            self.verdict_desc_var.set(
+                f"共处理 {total_files} 份程序（通过 {pass_files} 份，需留意 {warn_files} 份，"
+                f"失败 {fail_files} 份），请勿直接上机。"
+            )
+            self.progress_bar.set_tone("fail")
+        elif warn_files > 0 or repaired_total > 0 or report.total_wjnt_patched > 0:  # 状态：含告警、自动修正或 WJNT 补丁需提示低速确认
+            state = "warn"
+            bg, border = AMBER_BG, AMBER_BORDER
+            if report.total_risk_high > 0:  # 状态：存在高风险点醒目提示 T1 贴身确认
+                self.verdict_title_var.set(
+                    f"全部 {total_files} 份程序已生成（含 {report.total_risk_high} 个高风险点，请 T1 贴身确认）"
+                )
+                desc = (
+                    f"高风险 {report.total_risk_high} / 中风险 {report.total_risk_medium} / "
+                    f"低风险 {report.total_risk_low}，自动修正 L1 {report.total_repaired_l1} / "
+                    f"L2 {report.total_repaired_l2}"
+                )
+                if report.total_wjnt_patched > 0:
+                    desc += f" / WJNT {report.total_wjnt_patched} 处"
+                desc += "；请低速确认腕部与扫描球间隙后再上机。"
+                self.verdict_desc_var.set(desc)
+            elif repaired_total > 0:
+                self.verdict_title_var.set(
+                    f"全部 {total_files} 份程序已生成（已自动修正 {repaired_total} 个超限点）"
+                )
+                desc = (
+                    f"其中无损调整 {report.total_repaired_l1} 点、姿态微调 "
+                    f"{report.total_repaired_l2} 点"
+                )
+                if report.total_wjnt_patched > 0:
+                    desc += f"，WJNT 避奇异 {report.total_wjnt_patched} 处"
+                desc += "，建议首次上机调低倍率确认轨迹。"
+                self.verdict_desc_var.set(desc)
+            elif report.total_wjnt_patched > 0:  # 状态：仅 WJNT 补丁时说明避奇异处理
+                self.verdict_title_var.set(
+                    f"全部 {total_files} 份程序已生成（已自动补 WJNT 避奇异 {report.total_wjnt_patched} 处）"
+                )
+                self.verdict_desc_var.set(
+                    "程序无错误，L 段近奇异处已自动追加 WJNT 避免 SRVO-114，建议首次上机调低倍率确认。"
+                )
+            else:
+                self.verdict_title_var.set(
+                    f"全部 {total_files} 份程序已生成（含 {warn_files} 份提醒）"
+                )
+                self.verdict_desc_var.set(
+                    "程序无错误，部分点位含限位或指令提醒，建议首次上机调低倍率确认。"
+                )
+            self.progress_bar.set_tone("warn")
+        else:  # 状态：全部通过可直接上机
+            state = "pass"
+            bg, border = GREEN_BG, GREEN_BORDER
+            self.verdict_title_var.set(
+                f"转换全部成功（共 {total_files} 份程序 / {report.total_points} 个点位）"
+            )
+            self.verdict_desc_var.set(
+                "所有点位均通过运动学校验且无异常提醒，可直接拷贝至机器人使用。"
+            )
+            self.progress_bar.set_tone("pass")
+
+        self.verdict_box.configure(bg=bg, highlightbackground=border)
+        for widget in self._verdict_bg_widgets:
+            widget.configure(bg=bg)
+        self.verdict_emblem.set_state(state, bg)
+
+    def _update_filter_button_texts(self) -> None:
+        """依据当前结果刷新筛选按钮上的数量。"""
+        counts = {"all": len(self._all_rows), "fail": 0, "warn": 0, "ok": 0}
+        for _rec, key, _values in self._all_rows:
+            counts[key] = counts.get(key, 0) + 1
+        labels = {"all": "全部", "fail": "仅看失败", "warn": "仅看需留意", "ok": "仅看通过"}
+        for key, button in self._filter_buttons.items():
+            button.configure(text=f"{labels[key]} ({counts.get(key, 0)})")
+        if hasattr(self, "toggle_list_btn"):
+            count = len(self._all_rows)
+            if bool(self.file_list_open_var.get()):
+                self.toggle_list_btn.configure(text=f"收起文件清单 ({count})")
+            else:
+                self.toggle_list_btn.configure(text=f"查看文件清单 ({count})")
+
+    def _on_filter_click(self, key: str) -> None:
+        """切换结果清单的快速筛选条件。"""
+        self._active_filter = key
+        self._apply_filter(key)
+
+    def _apply_filter(self, key: str) -> None:
+        """按筛选条件重绘结果表格，保留全部行数据与记录映射。"""
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        self._records.clear()
+        row_index = 0
+        for rec, row_key, values in self._all_rows:
+            if key != "all" and row_key != key:  # 状态：按筛选条件跳过不匹配行
+                continue
+            if row_key == "fail":
+                tag = "row_fail"
+            elif row_key == "warn":
+                tag = "row_warn"
+            else:
+                tag = "row_ok_even" if row_index % 2 == 0 else "row_ok_odd"
+            iid = self.tree.insert("", "end", values=values, tags=(tag,))
+            self._records[iid] = rec
+            row_index += 1
+        for btn_key, button in self._filter_buttons.items():
+            if btn_key == key:
+                button.configure(bg=BLUE, fg="#FFFFFF")
+                setattr(button, "_base_bg", BLUE)
+                setattr(button, "_hover_bg", BLUE_HOVER)
+            else:
+                button.configure(bg="#F1F5F9", fg="#334155")
+                setattr(button, "_base_bg", "#F1F5F9")
+                setattr(button, "_hover_bg", "#E2E8F0")
+        self._update_filter_button_texts()
+
+    def _toggle_file_list(self) -> None:
+        """展开或收起文件清单。"""
+        self._set_file_list_open(not bool(self.file_list_open_var.get()))
+
+    def _set_file_list_open(self, open_state: bool) -> None:
+        """控制文件清单与筛选条的显隐。"""
+        open_state = bool(open_state)
+        self.file_list_open_var.set(open_state)
+        if open_state:
+            if not self.table_body.winfo_manager():
+                self.table_body.pack(fill="both", expand=True)
+            if not self.filter_bar.winfo_manager():
+                self.filter_bar.pack(side="left", padx=(8, 0))
+        else:
+            if self.table_body.winfo_manager():
+                self.table_body.pack_forget()
+            if self.filter_bar.winfo_manager():
+                self.filter_bar.pack_forget()
+        if hasattr(self, "toggle_list_btn"):
+            count = len(self._all_rows)
+            self.toggle_list_btn.configure(
+                text=f"收起文件清单 ({count})" if open_state else f"查看文件清单 ({count})"
+            )
+        self._refresh_results_pane_fill()
+
     def _on_tree_select(self, _event: object = None) -> None:
-        """点击表格行时展示对应文件的告警/错误/前 40 点摘要。"""
+        """点击表格行时展示对应文件的告警/错误/前 40 点摘要与中文结论。"""
         selection = self.tree.selection()
         if not selection:  # 状态：无选中项不刷新
             return
@@ -757,6 +1684,54 @@ class ConverterApp:
         if rec is None:  # 状态：非结果行忽略
             return
         self._show_detail(self._file_detail_lines(rec))
+        self._update_file_verdict(rec)
+
+    def _update_file_verdict(self, rec: FileConversionRecord) -> None:
+        """在表格下方以无术语中文展示当前文件的检验结论。"""
+        res = rec.result
+        if res.failed_count > 0 or res.errors:  # 状态：存在失败点为红色警告
+            bg, border, fg = RED_BG, RED_BORDER, "#991B1B"
+            text = (
+                f"{rec.relative_path}：该程序转换未通过（失败点位 {res.failed_count} 个），禁止拷贝上机；"
+                "请联系工程师展开技术日志排查。"
+            )
+        elif res.risk_high_count > 0:  # 状态：无失败但含高风险点用琥珀色醒目提示
+            bg, border, fg = AMBER_BG, AMBER_BORDER, "#92400E"
+            shown = list(res.high_risk_points[:8])
+            point_text = ", ".join(f"P[{i}]" for i in shown)
+            if len(res.high_risk_points) > 8:  # 状态：超过 8 个仅列前 8 个并写总数
+                point_text += f" 等共 {res.risk_high_count} 个"
+            text = (
+                f"{rec.relative_path}：程序已生成，但含 {res.risk_high_count} 个高风险点（{point_text}），"
+                f"含 {len(res.warnings)} 条提醒，请 T1 低速确认腕部与扫描球间隙后再上机。"
+            )
+        elif res.repaired_l1_count + res.repaired_l2_count + res.wjnt_patched_count > 0:  # 状态：超限点或 WJNT 已自动修正需提示低速试运行
+            repaired = res.repaired_l1_count + res.repaired_l2_count
+            if res.warnings:  # 状态：调整后仍有提醒用琥珀色
+                bg, border, fg = AMBER_BG, AMBER_BORDER, "#92400E"
+            else:
+                bg, border, fg = GREEN_BG, GREEN_BORDER, "#166534"
+            text = (
+                f"{rec.relative_path}：程序已生成，已自动调整 {repaired} 个超限点"
+                f"（L1 无损 {res.repaired_l1_count} / L2 微调 {res.repaired_l2_count}），"
+                f"WJNT 避奇异 {res.wjnt_patched_count} 处，中风险 {res.risk_medium_count} / "
+                f"低风险 {res.risk_low_count}，含 {len(res.warnings)} 条提醒，"
+                "建议先低速试运行确认后再上机。"
+            )
+        elif res.warnings:  # 状态：仅告警为琥珀色提醒
+            bg, border, fg = AMBER_BG, AMBER_BORDER, "#92400E"
+            text = (
+                f"{rec.relative_path}：程序已生成，但含 {len(res.warnings)} 条提醒（可能涉及软限位或指令），"
+                "建议先低速试运行确认后再上机。"
+            )
+        else:  # 状态：全部正常为绿色通过
+            bg, border, fg = GREEN_BG, GREEN_BORDER, "#166534"
+            text = (
+                f"{rec.relative_path}：检验通过（共 {res.point_count} 个点位，全部正常），可直接拷贝到机器人使用。"
+            )
+        self.file_verdict_frame.configure(bg=bg, highlightbackground=border)
+        self.file_verdict_label.configure(bg=bg, fg=fg)
+        self.file_verdict_var.set(text)
 
     @staticmethod
     def _file_detail_lines(rec: FileConversionRecord) -> list[tuple[str, str]]:
@@ -776,6 +1751,16 @@ class ConverterApp:
                 f"最大 IK 误差 {res.max_ik_pos_err_mm:.6f} mm / {res.max_ik_rot_err_deg:.6f} deg | "
                 f"最大回代 {res.max_roundtrip_joint_err_deg:.6f} deg",
             ),
+            (
+                "ok",
+                f"自动调整: L1 无损 {res.repaired_l1_count} | L2 微调 {res.repaired_l2_count}",
+            ),
+            ("ok", f"WJNT 奇异点修复: {res.wjnt_patched_count} 行"),
+            (
+                "warn" if res.risk_high_count > 0 else "ok",
+                f"风险分级(腕部/扫描球): 高风险 {res.risk_high_count} | "
+                f"中风险 {res.risk_medium_count} | 低风险 {res.risk_low_count}",
+            ),
             ("ok", f"关节版输出: {rec.joint_out or '未写出'}"),
             ("ok", f"125L 笛卡尔输出: {rec.target_out or '未写出'}"),
         ]
@@ -791,6 +1776,13 @@ class ConverterApp:
                 lines.append(("err", f"  {msg}"))
         else:
             lines.append(("ok", "无错误"))
+        if res.high_risk_points:  # 状态：列出高风险点号清单供核对
+            lines.append(
+                (
+                    "warn",
+                    "高风险点号清单: " + ", ".join(f"P[{i}]" for i in res.high_risk_points),
+                )
+            )
         lines.append(("ok", "--- 前 40 个点位关节角 / 125L 坐标对照 ---"))
         for point in res.points[:40]:  # 状态：仅展示前 40 个点防止卡顿
             lines.append(("ok", _point_summary_line(point)))
@@ -817,11 +1809,11 @@ class ConverterApp:
 
     def _open_output_dir(self) -> None:
         target = self._last_report.output_dir if self._last_report is not None else self.output_var.get()
-        self._open_path(target, "打开输出目录")
+        self._open_path(target, "打开输出文件夹")
 
     def _open_csv_report(self) -> None:
         csv_path = self._last_report.report_csv if self._last_report is not None else None
-        self._open_path(csv_path, "打开 CSV 报告")
+        self._open_path(csv_path, "CSV 报告")
 
     # ------- 页签二：单点计算 -------
 
@@ -982,7 +1974,7 @@ class ConverterApp:
 
     def _on_tab_changed(self, _event: object = None) -> None:
         """切到精度自检页签首次自动运行。"""
-        if self.notebook.index("current") == 2 and not self._selftest_ran:  # 状态：仅首次自动触发
+        if self.notebook.select() == str(self.tab_verify) and not self._selftest_ran:  # 状态：仅首次自动触发
             self._on_verify_click()
 
     # ------- 窗口销毁 -------
