@@ -10,10 +10,12 @@ import re
 from pathlib import Path
 
 import pytest
+from fanuc_ls2tp import parse_tp_sections
 
 from fanuc_ls_converter import (
     ConvertOptions,
     check_joint_limits,
+    compile_ls_text_to_tp,
     convert_ls_text,
     convert_path,
     forward_kinematics,
@@ -43,6 +45,7 @@ EXPECTED_CSV_HEADERS = [
     "告警数", "错误数", "错误摘要", "关节版输出", "笛卡尔版输出",
     "L1无损修复", "L2微调",
     "WJNT补丁数", "高风险点数", "中风险点数", "低风险点数", "高风险点号清单",
+    "TP输出", "TP编译状态",
 ]
 
 
@@ -731,6 +734,95 @@ def test_l_segment_singularity_auto_wjnt_and_disable(tmp_path, capsys):
     assert "P[2]" in captured
 
 
+def test_l_segment_rs_world_singularity_auto_wjnt():
+    points = [
+        ((51.121, 32.441, 3.159, 117.976, -11.253, -130.465), "J", "      .011"),
+        ((55.508, 26.991, 12.86, -25.501, -5.139, -86.446), "L", "      .011"),
+    ]
+    result = convert_ls_text(_build_repair_joint_ls(points), ConvertOptions())
+    point2 = next(item for item in result.points if item.index == 2)
+    assert result.wjnt_patched_count == 1
+    assert point2.wjnt_patched is True
+    assert point2.min_linear_j5_deg is not None and point2.min_linear_j5_deg < 4.0
+    assert any(
+        "[L段奇异点-已自动补WJNT]" in msg
+        and "RS WORLD" in msg
+        and "SLERP" in msg
+        for msg in point2.warnings
+    )
+
+
+def test_l_segment_rs_world_mid_limit_auto_wjnt():
+    points = [
+        ((-52.14, -26.14, -2.26, 16.58, -72.22, 118.54), "J", "      .011"),
+        ((-26.01, -27.58, 35.46, 171.14, -116.54, 82.27), "L", "      .011"),
+    ]
+    result = convert_ls_text(_build_repair_joint_ls(points), ConvertOptions())
+    point2 = next(item for item in result.points if item.index == 2)
+    assert result.wjnt_patched_count == 1
+    assert point2.wjnt_patched is True
+    assert any(
+        "[L段中段超限-已自动补WJNT]" in msg and "J5" in msg and "MOTN-017" in msg
+        for msg in point2.warnings
+    )
+
+
+def test_l_segment_turn_reversal_auto_wjnt_high():
+    points = [
+        ((-20.0, 30.0, -40.0, 0.0, -30.0, 0.0), "J", "      .011"),
+        ((-20.0, 30.0, -40.0, 60.0, -30.0, 200.0), "L", "      .011"),
+    ]
+    result = convert_ls_text(_build_repair_joint_ls(points), ConvertOptions())
+    point2 = next(item for item in result.points if item.index == 2)
+    assert result.wjnt_patched_count == 1
+    assert point2.wjnt_patched is True
+    assert point2.risk_level == "HIGH"
+    assert any(
+        "[L段反向绕圈-已自动补WJNT]" in msg and "圈数偏差" in msg
+        for msg in point2.warnings
+    )
+
+
+def test_l1_turn_residual_large_jump_marks_high():
+    points = [
+        ((-20.0, 30.0, -40.0, 10.0, -30.0, 370.0), "J", "      .011"),
+        ((-20.0, 30.0, -40.0, 10.0, -30.0, 10.0), "C", "      .011"),
+        ((-20.0, 30.0, -40.0, 10.0, -30.0, -10.0), "J", "      .011"),
+    ]
+    result = convert_ls_text(_build_repair_joint_ls(points), ConvertOptions())
+    point1 = next(item for item in result.points if item.index == 1)
+    point2 = next(item for item in result.points if item.index == 2)
+    point3 = next(item for item in result.points if item.index == 3)
+    assert point1.repair_level == "L1_TURN"
+    assert point2.repair_level == "L1_TURN"
+    assert point1.joints_deg[5] == pytest.approx(10.0, abs=0.05)
+    assert point2.joints_deg[5] == pytest.approx(-350.0, abs=0.05)
+    assert point3.joints_deg[5] == pytest.approx(-10.0, abs=0.05)
+    assert point3.risk_level == "HIGH"
+    assert any(
+        "[L1切圈大跨度转腕]" in msg and "J6" in msg and "放大至 340.0°" in msg
+        for msg in point3.warnings
+    )
+
+
+def test_l1_turn_cut_prefers_large_j_span_over_scan():
+    points = [
+        ((-20.0, 30.0, -40.0, 10.0, -30.0, 380.0), "J", "      .011"),
+        ((-20.0, 30.0, -40.0, 10.0, -30.0, 30.0), "J", "      .011"),
+        ((-20.0, 30.0, -40.0, 10.0, -30.0, 32.0), "L", "      .011"),
+        ((-20.0, 30.0, -40.0, 10.0, -30.0, 35.0), "L", "      .011"),
+    ]
+    result = convert_ls_text(_build_repair_joint_ls(points), ConvertOptions())
+    by_index = {item.index: item for item in result.points}
+    assert by_index[1].joints_deg[5] == pytest.approx(20.0, abs=0.05)
+    assert by_index[2].joints_deg[5] == pytest.approx(30.0, abs=0.05)
+    assert by_index[3].joints_deg[5] == pytest.approx(32.0, abs=0.05)
+    assert by_index[4].joints_deg[5] == pytest.approx(35.0, abs=0.05)
+    assert not any(
+        "[L1切圈大跨度转腕]" in msg for item in result.points for msg in item.warnings
+    )
+
+
 def test_risk_levels_l1_rail_l1_turn_l2_pose_l2_clamp():
     rail_text = _build_repair_joint_ls(
         [((-20.0, 76.5, -60.0, 10.0, -50.0, 20.0), "J", "   725.515")]
@@ -809,6 +901,160 @@ def test_risk_levels_l1_rail_l1_turn_l2_pose_l2_clamp():
         ConvertOptions(auto_repair_limits=False),
     )
     assert soft_result.points[0].risk_level == "HIGH"
+
+
+# ------- TP 编译集成 -------
+
+
+def test_emit_tp_single_file_writes_valid_tp(tmp_path):
+    src = _write_sample(tmp_path / "src" / "TESTSYN1.LS", _build_sample_ls(uf_cart=0))
+    out = tmp_path / "out_tp"
+    report = convert_path(src, out, ConvertOptions(), emit_tp=True)
+    assert report.emit_tp is True
+    assert report.total_tp_compiled == 1
+    assert report.total_tp_failed == 0
+    rec = report.files[0]
+    tp_path = out / "tp" / "TESTSYN1.tp"
+    assert Path(rec.tp_out) == tp_path
+    assert rec.tp_error is None
+    assert tp_path.exists()
+
+    sections = parse_tp_sections(tp_path.read_bytes())
+    assert sections["prog_name"] == "TESTSYN1"
+    pos_records = sections["pos_records"]
+    assert len(pos_records) == 4
+    # 状态：GP1+GP3 双组点位组掩码为 1|4=5
+    assert all(item.group_mask == 5 for item in pos_records)
+    assert sections["mn_lines"][1].startswith("L P[2]")
+
+    tp_bytes, tp_warnings = compile_ls_text_to_tp(
+        rec.result.target_ls_text, strict=False
+    )
+    assert parse_tp_sections(tp_bytes)["prog_name"] == "TESTSYN1"
+    assert tp_warnings == ()
+
+    data = json.loads((out / "conversion_report.json").read_text(encoding="utf-8"))
+    assert data["emit_tp"] is True
+    assert data["rgx_path"] is None
+    assert data["tp_compiled_count"] == 1
+    assert data["tp_failed_count"] == 0
+    assert data["files"][0]["tp_out"] == str(tp_path)
+    assert data["files"][0]["tp_warnings"] == []
+    assert data["files"][0]["tp_error"] is None
+
+    rows = list(
+        csv.reader((out / "conversion_report.csv").read_text(encoding="utf-8-sig").splitlines())
+    )
+    assert rows[0] == EXPECTED_CSV_HEADERS
+    assert rows[1][23] == str(tp_path)
+    assert rows[1][24] == "已编译"
+
+
+def test_emit_tp_batch_directory_with_wjnt_patch(tmp_path):
+    root = tmp_path / "batch_tp"
+    _write_sample(root / "A.LS", _build_sample_ls(uf_cart=0))
+    _write_sample(
+        root / "B.LS", _build_sample_ls(uf_cart=0).replace("TESTSYN1", "TESTSYN2")
+    )
+    _write_sample(root / "erract.ls", "1: alarm log\r\n/POS\r\n")
+    points = [
+        ((-20.0, 30.0, -40.0, 0.0, -2.0, 0.0), "J", "      .011"),
+        ((-20.0, 30.0, -40.0, 60.0, -3.0, -30.0), "L", "      .011"),
+    ]
+    _write_sample(root / "C.LS", _build_repair_joint_ls(points))
+
+    out = tmp_path / "out_tp_batch"
+    report = convert_path(root, out, ConvertOptions(), emit_tp=True)
+    assert report.total_files == 3
+    assert report.total_tp_compiled == 3
+    assert report.total_tp_failed == 0
+    for name in ("A.tp", "B.tp", "C.tp"):
+        assert (out / "tp" / name).exists()
+
+    wjnt_sections = parse_tp_sections((out / "tp" / "C.tp").read_bytes())
+    assert wjnt_sections["prog_name"] == "REPAIR01"
+    assert any("WJNT" in line for line in wjnt_sections["mn_lines"])
+    assert all(item.group_mask == 5 for item in wjnt_sections["pos_records"])
+
+    data = json.loads((out / "conversion_report.json").read_text(encoding="utf-8"))
+    assert data["tp_compiled_count"] == 3
+    assert data["tp_failed_count"] == 0
+    assert [item["tp_out"] for item in data["files"]] == [
+        str(out / "tp" / name) for name in ("A.tp", "B.tp", "C.tp")
+    ]
+
+    rows = list(
+        csv.reader(
+            (out / "conversion_report.csv").read_text(encoding="utf-8-sig").splitlines()
+        )
+    )
+    assert rows[0] == EXPECTED_CSV_HEADERS
+    assert [row[1] for row in rows[1:]] == ["A.LS", "B.LS", "C.LS"]
+    assert [row[24] for row in rows[1:]] == ["已编译", "已编译", "已编译"]
+    assert all(row[23] for row in rows[1:])
+
+    # 状态：目录模式传入 tp_out 与单文件输出一样报参数错误
+    with pytest.raises(ValueError):
+        convert_path(root, tmp_path / "out_tp_bad", ConvertOptions(), tp_out=tmp_path / "x.tp")
+
+
+def test_cli_emit_tp_and_tp_out(tmp_path, capsys):
+    src = _write_sample(tmp_path / "src" / "TESTSYN1.LS", _build_sample_ls(uf_cart=0))
+    out = tmp_path / "out_cli_tp"
+    code = main(["convert", str(src), "-o", str(out), "--emit-tp"])
+    captured = capsys.readouterr().out
+    assert code == 0
+    assert "TP 编译: 成功 1 / 失败 0" in captured
+    assert (out / "tp" / "TESTSYN1.tp").exists()
+    assert parse_tp_sections((out / "tp" / "TESTSYN1.tp").read_bytes())["prog_name"] == "TESTSYN1"
+
+    tp_out = tmp_path / "custom" / "CUSTOM.TP"
+    code = main([
+        "convert", str(src), "-o", str(tmp_path / "out_cli_tp2"),
+        "--emit-tp", "--tp-out", str(tp_out),
+    ])
+    captured = capsys.readouterr().out
+    assert code == 0
+    assert "TP 编译: 成功 1 / 失败 0" in captured
+    assert tp_out.exists()
+    assert parse_tp_sections(tp_out.read_bytes())["prog_name"] == "TESTSYN1"
+
+
+def test_tp_strict_long_prog_name_records_error(tmp_path, capsys):
+    text = _build_sample_ls(uf_cart=0).replace("TESTSYN1", "LONGNAME123")
+    src = _write_sample(tmp_path / "src" / "LONGNAME123.LS", text)
+    out = tmp_path / "out_strict"
+    report = convert_path(src, out, ConvertOptions(), emit_tp=True, tp_strict=True)
+    rec = report.files[0]
+    assert rec.tp_out is None
+    assert rec.tp_error is not None and "LONGNAME123" in rec.tp_error
+    assert report.total_tp_compiled == 0
+    assert report.total_tp_failed == 1
+    assert not (out / "tp" / "LONGNAME123.tp").exists()
+    # 状态：TP 编译失败不影响 LS 文本输出
+    assert (out / "joint" / "LONGNAME123.LS").exists()
+
+    rows = list(
+        csv.reader(
+            (out / "conversion_report.csv").read_text(encoding="utf-8-sig").splitlines()
+        )
+    )
+    assert rows[1][23] == ""
+    assert rows[1][24].startswith("失败: ")
+
+    loose = convert_path(
+        src, tmp_path / "out_loose", ConvertOptions(), emit_tp=True, write_report=False
+    )
+    assert loose.total_tp_compiled == 1
+
+    code = main([
+        "convert", str(src), "-o", str(tmp_path / "out_cli_strict"),
+        "--emit-tp", "--tp-strict",
+    ])
+    captured = capsys.readouterr().out
+    assert code == 1
+    assert "TP 编译: 成功 0 / 失败 1" in captured
+    assert "TP 编译失败" in captured
 
 
 # ------- 现场真实 .LS 回归（可选：由环境变量指定目录） -------

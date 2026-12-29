@@ -12,6 +12,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from fanuc_ls2tp import (
+    CompileError,
+    RgxProfile,
+    compile_ls_to_tp,
+    default_site_profile,
+    load_rgx_profile,
+)
+
 from .kinematics import (
     FanucConfig,
     KinematicsError,
@@ -42,6 +50,27 @@ from .ls_io import (
     read_ls_file,
     write_ls_file,
 )
+
+# ------- TP 编译集成 -------
+
+
+def compile_ls_text_to_tp(
+    ls_text: str,
+    *,
+    profile: RgxProfile | None = None,
+    rgx_path: Path | None = None,
+    strict: bool = False,
+) -> tuple[bytes, tuple[str, ...]]:
+    """将 .LS 文本编译为二进制 .TP，返回字节与告警元组。"""
+    if profile is not None:  # 状态：优先使用调用方传入的配置
+        used_profile = profile
+    elif rgx_path is not None:  # 状态：未传配置时按给定 .rgx 文件解析
+        used_profile = load_rgx_profile(rgx_path)
+    else:  # 状态：均未提供时使用内置 125L+GP3 站点配置
+        used_profile = default_site_profile()
+    tp_bytes, report = compile_ls_to_tp(ls_text, used_profile, strict=strict)
+    return tp_bytes, tuple(report.warnings)
+
 
 # ------- 配置与报告结构 -------
 
@@ -216,6 +245,9 @@ class FileConversionRecord:
     result: FileConversionResult
     joint_out: str | None
     target_out: str | None
+    tp_out: str | None = None
+    tp_warnings: tuple[str, ...] = ()
+    tp_error: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         """转为报告字典。"""
@@ -224,6 +256,9 @@ class FileConversionRecord:
             "relative_path": self.relative_path,
             "joint_out": self.joint_out,
             "target_out": self.target_out,
+            "tp_out": self.tp_out,
+            "tp_warnings": list(self.tp_warnings),
+            "tp_error": self.tp_error,
         }
         data.update(self.result.to_dict())
         return data
@@ -242,6 +277,8 @@ class BatchConversionReport:
     report_csv: str | None = None
     preserve_pulses: bool = False
     auto_repair_limits: bool = False
+    emit_tp: bool = False
+    rgx_path: str | None = None
 
     @property
     def total_files(self) -> int:
@@ -309,6 +346,16 @@ class BatchConversionReport:
         return sum(len(rec.result.errors) for rec in self.files)
 
     @property
+    def total_tp_compiled(self) -> int:
+        """TP 编译成功文件数。"""
+        return sum(1 for rec in self.files if rec.tp_out is not None)
+
+    @property
+    def total_tp_failed(self) -> int:
+        """TP 编译失败文件数。"""
+        return sum(1 for rec in self.files if rec.tp_error is not None)
+
+    @property
     def max_ik_pos_err_mm(self) -> float:
         """全部文件最大 IK 位置误差。"""
         return max((rec.result.max_ik_pos_err_mm for rec in self.files), default=0.0)
@@ -348,6 +395,10 @@ class BatchConversionReport:
             "max_ik_pos_err_mm": self.max_ik_pos_err_mm,
             "max_ik_rot_err_deg": self.max_ik_rot_err_deg,
             "max_roundtrip_joint_err_deg": self.max_roundtrip_joint_err_deg,
+            "emit_tp": self.emit_tp,
+            "rgx_path": self.rgx_path,
+            "tp_compiled_count": self.total_tp_compiled,
+            "tp_failed_count": self.total_tp_failed,
             "report_json": self.report_json,
             "report_csv": self.report_csv,
             "files": [rec.to_dict() for rec in self.files],
@@ -892,6 +943,30 @@ def convert_ls_text(
     for line in program.motion_lines:
         curr_state = state_by_idx.get(line.point_index)
         if (
+            prev_state is not None
+            and curr_state is not None
+            and prev_state.initial_target_joints is not None
+            and curr_state.initial_target_joints is not None
+            and prev_state.target_joints is not None
+            and curr_state.target_joints is not None
+            and (prev_state.turn_shifts or curr_state.turn_shifts)
+        ):  # 状态：切圈解绕后复查是否把转角放大成大跨度转腕
+            prev_init = prev_state.initial_target_joints
+            curr_init = curr_state.initial_target_joints
+            prev_now = prev_state.target_joints
+            curr_now = curr_state.target_joints
+            for axis in (3, 5):
+                d_orig = abs(float(curr_init[axis]) - float(prev_init[axis]))
+                d_new = abs(float(curr_now[axis]) - float(prev_now[axis]))
+                if d_new > 180.0 and d_new - d_orig > 180.0:
+                    _merge_risk(curr_state, "HIGH")
+                    curr_state.risk_warnings.append(
+                        f"P[{curr_state.idx}] [L1切圈大跨度转腕] 第 {line.line_no} 行 "
+                        f"{line.cmd} P[{prev_state.idx}]->P[{curr_state.idx}] "
+                        f"J{axis + 1} 转角由 {d_orig:.1f}° 放大至 {d_new:.1f}°，"
+                        f"请 T1 低速确认扫描球间隙（高风险）"
+                    )
+        if (
             line.cmd == "L"
             and prev_state is not None
             and curr_state is not None
@@ -919,7 +994,19 @@ def convert_ls_text(
                     or sig.min_abs_j5_deg < curr_state.min_linear_j5_deg
                 ):
                     curr_state.min_linear_j5_deg = float(sig.min_abs_j5_deg)
-                if sig.min_abs_j5_deg < 4.0:
+                reason = sig.needs_wjnt_reason
+                if reason is not None:
+                    rs_min = (
+                        sig.rs_world_min_j5_deg
+                        if sig.rs_world_min_j5_deg is not None
+                        else sig.min_abs_j5_deg
+                    )
+                    sl_min = (
+                        sig.slerp_min_j5_deg
+                        if sig.slerp_min_j5_deg is not None
+                        else sig.min_abs_j5_deg
+                    )
+                    err_j4, err_j6 = sig.turn_mismatch_deg
                     if options.auto_repair_limits and not line.has_wjnt:
                         patch = patch_motion_line_wjnt(text, line)
                         if patch is not None:
@@ -928,26 +1015,75 @@ def convert_ls_text(
                                 wjnt_patch_items.append(patch)
                                 wjnt_patched_count += 1
                             curr_state.wjnt_patched = True
-                        seg_level = (
-                            "HIGH" if sig.wjnt_scanner_dev_mm > 25.0
-                            else "MEDIUM" if sig.wjnt_scanner_dev_mm > 10.0
-                            else "LOW"
-                        )
-                        _merge_risk(curr_state, seg_level)
-                        curr_state.risk_warnings.append(
-                            f"P[{curr_state.idx}] [L段奇异点-已自动补WJNT] 第 {line.line_no} 行 "
-                            f"L P[{prev_state.idx}]->P[{curr_state.idx}] 中段最小|J5|="
-                            f"{sig.min_abs_j5_deg:.2f}°(<4°)，已自动追加 WJNT 避免 SRVO-114；"
-                            f"端点 0 偏移，过渡途中扫描球侧摆约 {sig.wjnt_scanner_dev_mm:.1f} mm"
-                            f"（{RISK_LEVEL_LABELS[seg_level]}）"
-                        )
+                        if reason == "SINGULARITY":
+                            seg_level = (
+                                "HIGH" if sig.wjnt_scanner_dev_mm > 25.0
+                                else "MEDIUM" if sig.wjnt_scanner_dev_mm > 10.0
+                                else "LOW"
+                            )
+                            _merge_risk(curr_state, seg_level)
+                            curr_state.risk_warnings.append(
+                                f"P[{curr_state.idx}] [L段奇异点-已自动补WJNT] 第 {line.line_no} 行 "
+                                f"L P[{prev_state.idx}]->P[{curr_state.idx}] "
+                                f"RS WORLD 中段最小|J5|={rs_min:.2f}°、"
+                                f"SLERP 中段最小|J5|={sl_min:.2f}°(<4°)，已自动追加 WJNT 避免 SRVO-114；"
+                                f"端点 0 偏移，过渡途中扫描球侧摆约 {sig.wjnt_scanner_dev_mm:.1f} mm"
+                                f"（{RISK_LEVEL_LABELS[seg_level]}）"
+                            )
+                        elif reason == "TURN_REVERSAL":
+                            _merge_risk(curr_state, "HIGH")
+                            curr_state.risk_warnings.append(
+                                f"P[{curr_state.idx}] [L段反向绕圈-已自动补WJNT] 第 {line.line_no} 行 "
+                                f"L P[{prev_state.idx}]->P[{curr_state.idx}] J4 圈数偏差 "
+                                f"{err_j4:+.1f}°、J6 圈数偏差 {err_j6:+.1f}°"
+                                f"（避免最短角插补反方向绕圈差 360°，已自动追加 WJNT，请 T1 低速确认）"
+                            )
+                        else:  # 状态：MID_LIMIT 中段越限补 WJNT
+                            seg_level = (
+                                "HIGH" if sig.wjnt_scanner_dev_mm > 25.0
+                                else "MEDIUM" if sig.wjnt_scanner_dev_mm > 10.0
+                                else "LOW"
+                            )
+                            _merge_risk(curr_state, seg_level)
+                            axes_text = "/".join(sig.mid_limit_axes)
+                            curr_state.risk_warnings.append(
+                                f"P[{curr_state.idx}] [L段中段超限-已自动补WJNT] 第 {line.line_no} 行 "
+                                f"L P[{prev_state.idx}]->P[{curr_state.idx}] 中段越限轴 "
+                                f"{axes_text}，WJNT 已消除中段 MOTN-017 超限；"
+                                f"过渡途中扫描球侧摆约 {sig.wjnt_scanner_dev_mm:.1f} mm"
+                                f"（{RISK_LEVEL_LABELS[seg_level]}）"
+                            )
                     elif not options.auto_repair_limits and not line.has_wjnt:
                         _merge_risk(curr_state, "HIGH")
-                        curr_state.risk_warnings.append(
-                            f"P[{curr_state.idx}] [L段奇异点预警] 第 {line.line_no} 行 "
-                            f"L P[{prev_state.idx}]->P[{curr_state.idx}] 中段最小|J5|="
-                            f"{sig.min_abs_j5_deg:.2f}°(<4°)，运行可能报 SRVO-114，建议补 WJNT 或改 J"
-                        )
+                        if reason == "SINGULARITY":
+                            curr_state.risk_warnings.append(
+                                f"P[{curr_state.idx}] [L段奇异点预警] 第 {line.line_no} 行 "
+                                f"L P[{prev_state.idx}]->P[{curr_state.idx}] "
+                                f"RS WORLD 最小|J5|={rs_min:.2f}°、SLERP 最小|J5|={sl_min:.2f}°"
+                                f"(<4°)，运行可能报 SRVO-114，建议补 WJNT 或改 J"
+                            )
+                        elif reason == "TURN_REVERSAL":
+                            curr_state.risk_warnings.append(
+                                f"P[{curr_state.idx}] [L段反向绕圈预警] 第 {line.line_no} 行 "
+                                f"L P[{prev_state.idx}]->P[{curr_state.idx}] J4 圈数偏差 "
+                                f"{err_j4:+.1f}°、J6 圈数偏差 {err_j6:+.1f}°"
+                                f"（最短角插补反方向绕圈差 360°，建议补 WJNT 或改 J）"
+                            )
+                        else:
+                            axes_text = "/".join(sig.mid_limit_axes)
+                            curr_state.risk_warnings.append(
+                                f"P[{curr_state.idx}] [L段中段超限预警] 第 {line.line_no} 行 "
+                                f"L P[{prev_state.idx}]->P[{curr_state.idx}] 中段越限轴 "
+                                f"{axes_text}，运行可能报 MOTN-017，建议补 WJNT 或改 J"
+                            )
+                elif sig.mid_limit_axes and sig.wjnt_mid_limit_axes and not line.has_wjnt:
+                    _merge_risk(curr_state, "HIGH")
+                    curr_state.risk_warnings.append(
+                        f"P[{curr_state.idx}] [L段中段超限预警] 第 {line.line_no} 行 "
+                        f"L P[{prev_state.idx}]->P[{curr_state.idx}] 中段越限轴 "
+                        f"{'/'.join(sig.mid_limit_axes)}，补 WJNT 仍无法消除中段越限"
+                        f"（残留 {'/'.join(sig.wjnt_mid_limit_axes)}），需人工改 J 或增补过渡点"
+                    )
                 elif sig.min_abs_j5_deg < 5.0 and not line.has_wjnt:
                     _merge_risk(curr_state, "MEDIUM")
                     curr_state.risk_warnings.append(
@@ -1140,6 +1276,40 @@ def convert_ls_text(
 # ------- 报告写出 -------
 
 
+def _tp_status_text(rec: FileConversionRecord) -> str:
+    """生成 CSV 中的 TP 编译状态文本。"""
+    if rec.tp_error is not None:  # 状态：优先展示编译失败原因
+        return f"失败: {rec.tp_error}"
+    if rec.tp_out is not None:  # 状态：成功时按告警条数补后缀
+        if rec.tp_warnings:
+            return f"已编译 ({len(rec.tp_warnings)}条告警)"
+        return "已编译"
+    return ""
+
+
+def _compile_result_tp(
+    result: FileConversionResult,
+    tp_target: Path,
+    profile: RgxProfile,
+    *,
+    prefer_target: bool,
+    strict: bool,
+) -> tuple[str | None, tuple[str, ...], str | None]:
+    """为一个已转换结果编译 TP，返回输出路径、告警与错误。"""
+    if result.failed_count > 0 or result.errors:  # 状态：存在失败点位时跳过 TP 编译
+        return None, (), "存在转换失败点位，已跳过 TP 编译"
+    ls_source = result.target_ls_text if prefer_target else result.joint_ls_text
+    try:
+        tp_bytes, comp_report = compile_ls_to_tp(ls_source, profile, strict=strict)
+        tp_target.parent.mkdir(parents=True, exist_ok=True)
+        tp_target.write_bytes(tp_bytes)
+    except CompileError as exc:  # 状态：编译错误只记录在当前文件
+        return None, (), str(exc)
+    except Exception as exc:  # 状态：写出等其它异常同样不中断整批
+        return None, (), str(exc)
+    return str(tp_target), tuple(comp_report.warnings), None
+
+
 def _write_reports(out_root: Path, report: BatchConversionReport, json_path: Path, csv_path: Path) -> None:
     """写出 JSON 与 UTF-8-SIG 编码的 CSV 报告。"""
     json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1154,6 +1324,7 @@ def _write_reports(out_root: Path, report: BatchConversionReport, json_path: Pat
         "告警数", "错误数", "错误摘要", "关节版输出", "笛卡尔版输出",
         "L1无损修复", "L2微调",
         "WJNT补丁数", "高风险点数", "中风险点数", "低风险点数", "高风险点号清单",
+        "TP输出", "TP编译状态",
     ]
     with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
@@ -1184,6 +1355,8 @@ def _write_reports(out_root: Path, report: BatchConversionReport, json_path: Pat
                 res.risk_medium_count,
                 res.risk_low_count,
                 ", ".join(f"P[{i}]" for i in res.high_risk_points),
+                rec.tp_out or "",
+                _tp_status_text(rec),
             ])
 
 
@@ -1202,6 +1375,10 @@ def convert_path(
     recursive: bool = False,
     write_report: bool = True,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    emit_tp: bool = False,
+    tp_out: Path | None = None,
+    rgx_path: Path | None = None,
+    tp_strict: bool = False,
 ) -> BatchConversionReport:
     """转换单个 .LS 文件或目录下的全部 .ls 程序。"""
     src = Path(input_path)
@@ -1219,10 +1396,17 @@ def convert_path(
 
     records: list[FileConversionRecord] = []
     skipped: list[str] = []
+    prefer_target_source = emit_target or not emit_joint  # 状态：仅 emit_joint 时改用关节版编译
+    rgx_profile: RgxProfile | None = None
+    if emit_tp:  # 状态：批处理前统一解析一次站点配置
+        rgx_profile = (
+            load_rgx_profile(rgx_path) if rgx_path is not None else default_site_profile()
+        )
 
     if src.is_dir():
-        if joint_out is not None or target_out is not None:  # 状态：目录模式不接受单文件输出路径
-            raise ValueError("目录输入模式不支持 --joint-out / --cart-out")
+        # 状态：目录模式不接受单文件输出路径
+        if joint_out is not None or target_out is not None or tp_out is not None:
+            raise ValueError("目录输入模式不支持 --joint-out / --cart-out / --tp-out")
         out_root.mkdir(parents=True, exist_ok=True)  # 状态：目录模式必须写出到 out_root
         out_resolved = out_root.resolve()
         candidates = list(src.rglob("*") if recursive else src.iterdir())
@@ -1249,6 +1433,17 @@ def convert_path(
                 write_ls_file(joint_target, result.joint_ls_text, encoding=result.encoding)
             if emit_target:
                 write_ls_file(cart_target, result.target_ls_text, encoding=result.encoding)
+            tp_path_str: str | None = None
+            tp_warnings: tuple[str, ...] = ()
+            tp_error: str | None = None
+            if emit_tp and rgx_profile is not None:  # 状态：目录模式 .TP 写到 tp 子目录
+                tp_path_str, tp_warnings, tp_error = _compile_result_tp(
+                    result,
+                    out_root / "tp" / rel.with_suffix(".tp"),
+                    rgx_profile,
+                    prefer_target=prefer_target_source,
+                    strict=tp_strict,
+                )
             records.append(
                 FileConversionRecord(
                     source_path=str(path),
@@ -1256,6 +1451,9 @@ def convert_path(
                     result=result,
                     joint_out=str(joint_target) if emit_joint else None,
                     target_out=str(cart_target) if emit_target else None,
+                    tp_out=tp_path_str,
+                    tp_warnings=tp_warnings,
+                    tp_error=tp_error,
                 )
             )
             done += 1
@@ -1268,10 +1466,16 @@ def convert_path(
         result = convert_ls_text(text, options, encoding=enc, source_label=str(src))
         joint_target = Path(joint_out) if joint_out is not None else out_root / "joint" / src.name
         cart_target = Path(target_out) if target_out is not None else out_root / target_dir_name / src.name
+        tp_target = (
+            Path(tp_out)
+            if tp_out is not None
+            else out_root / "tp" / src.with_suffix(".tp").name
+        )
         out_root_resolved = out_root.resolve()
         writes_under_out_root = (
             (emit_joint and joint_target.resolve().is_relative_to(out_root_resolved))
             or (emit_target and cart_target.resolve().is_relative_to(out_root_resolved))
+            or (emit_tp and tp_target.resolve().is_relative_to(out_root_resolved))
         )
         if writes_under_out_root or write_report:  # 状态：仅确有输出落在 out_root 时才建目录
             out_root.mkdir(parents=True, exist_ok=True)
@@ -1279,6 +1483,17 @@ def convert_path(
             write_ls_file(joint_target, result.joint_ls_text, encoding=result.encoding)
         if emit_target:
             write_ls_file(cart_target, result.target_ls_text, encoding=result.encoding)
+        tp_path_str = None
+        tp_warnings = ()
+        tp_error = None
+        if emit_tp and rgx_profile is not None:  # 状态：单文件模式按 tp_out 或默认 tp 子目录写出
+            tp_path_str, tp_warnings, tp_error = _compile_result_tp(
+                result,
+                tp_target,
+                rgx_profile,
+                prefer_target=prefer_target_source,
+                strict=tp_strict,
+            )
         records.append(
             FileConversionRecord(
                 source_path=str(src),
@@ -1286,6 +1501,9 @@ def convert_path(
                 result=result,
                 joint_out=str(joint_target) if emit_joint else None,
                 target_out=str(cart_target) if emit_target else None,
+                tp_out=tp_path_str,
+                tp_warnings=tp_warnings,
+                tp_error=tp_error,
             )
         )
         if progress_callback is not None:  # 状态：单文件模式完成即回调一次
@@ -1303,6 +1521,8 @@ def convert_path(
         report_csv=str(csv_path) if write_report else None,
         preserve_pulses=options.preserve_pulses,
         auto_repair_limits=options.auto_repair_limits,
+        emit_tp=emit_tp,
+        rgx_path=str(rgx_path) if rgx_path is not None else None,
     )
     if write_report:  # 状态：按需写出 JSON 与 CSV
         out_root.mkdir(parents=True, exist_ok=True)

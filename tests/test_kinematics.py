@@ -474,3 +474,58 @@ def test_repair_pose_limits_negative_j4_keeps_turn():
     assert pose_result.level == "L2_POSE"
     assert pose_result.joints_deg[3] == pytest.approx(-184.84, abs=0.5)
     assert pose_result.joints_deg[3] < 0.0
+
+
+def test_analyze_rs_world_singularity_priority():
+    model = get_model("125L")
+    joints_a = (51.121, 32.441, 3.159, 117.976, -11.253, -130.465)
+    joints_b = (55.508, 26.991, 12.86, -25.501, -5.139, -86.446)
+    result = analyze_linear_segment_singularity(joints_a, joints_b, model)
+    assert result.rs_world_min_j5_deg is not None
+    assert result.slerp_min_j5_deg is not None
+    assert result.rs_world_min_j5_deg < 4.0
+    assert result.slerp_min_j5_deg >= 4.4
+    assert result.min_abs_j5_deg == pytest.approx(result.rs_world_min_j5_deg)
+    assert result.needs_wjnt_reason == "SINGULARITY"
+    assert result.wjnt_scanner_dev_mm > 0.0
+    assert result.wjnt_flange_dev_mm < 0.05
+
+
+def test_analyze_rs_world_mid_limit_without_wjnt_limit():
+    model = get_model("125L")
+    joints_a = (-52.14, -26.14, -2.26, 16.58, -72.22, 118.54)
+    joints_b = (-26.01, -27.58, 35.46, 171.14, -116.54, 82.27)
+    assert check_joint_limits(joints_a, model) == ()
+    assert check_joint_limits(joints_b, model) == ()
+    result = analyze_linear_segment_singularity(joints_a, joints_b, model)
+    assert "J5" in result.mid_limit_axes
+    assert result.wjnt_mid_limit_axes == ()
+    assert result.needs_wjnt_reason == "MID_LIMIT"
+    assert result.wjnt_scanner_dev_mm > 0.0
+
+
+def test_analyze_turn_reversal_reason():
+    model = get_model("125L")
+    joints_a = (-20.0, 30.0, -40.0, 0.0, -30.0, 0.0)
+    joints_b = (-20.0, 30.0, -40.0, 60.0, -30.0, 200.0)
+    result = analyze_linear_segment_singularity(joints_a, joints_b, model)
+    assert result.needs_wjnt_reason == "TURN_REVERSAL"
+    assert abs(result.turn_mismatch_deg[1]) == pytest.approx(360.0, abs=1.0)
+    assert max(abs(v) for v in result.turn_mismatch_deg) > 30.0
+
+
+def test_unwind_cut_prefers_large_j_span_over_scan():
+    shifts = unwind_wrist_axis_sequence(
+        [380.0, 30.0, 32.0, 35.0],
+        [False, False, True, True],
+        lo_deg=-360.0,
+        hi_deg=360.0,
+    )
+    assert shifts == (-1, 0, 0, 0)
+    forced = unwind_wrist_axis_sequence(
+        [370.0, 10.0, -10.0],
+        [False, True, False],
+        lo_deg=-360.0,
+        hi_deg=360.0,
+    )
+    assert forced == (-1, -1, 0)

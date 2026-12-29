@@ -518,11 +518,11 @@ def unwind_wrist_axis_sequence(
     dp: list[list[float]] = [[math.inf] * len(item) for item in candidates]
     prev: list[list[int]] = [[-1] * len(item) for item in candidates]
     for k, shift in enumerate(candidates[0]):
-        dp[0][k] = 2.0 * abs(shift)
+        dp[0][k] = 0.2 * abs(shift)
     for i in range(1, count):
         d_orig = vals[i] - vals[i - 1]
         for k, shift in enumerate(candidates[i]):
-            single_cost = 2.0 * abs(shift)
+            single_cost = 0.2 * abs(shift)
             best_cost = math.inf
             best_prev = -1
             for pk, prev_shift in enumerate(candidates[i - 1]):
@@ -536,7 +536,7 @@ def unwind_wrist_axis_sequence(
                     d_new = (vals[i] + 360.0 * shift) - (vals[i - 1] + 360.0 * prev_shift)
                     trans = abs(d_new) - abs(d_orig) + 30.0 * abs(shift - prev_shift)
                     if abs(d_new) > 180.0 and abs(d_new) > abs(d_orig) + 1.0:
-                        trans += 500.0
+                        trans += 500.0 + 4.0 * (abs(d_new) - 180.0)
                 total = dp[i - 1][pk] + trans + single_cost
                 if total < best_cost:
                     best_cost = total
@@ -715,6 +715,12 @@ class LinearSegmentSingularity:
     wjnt_flange_dev_mm: float
     wjnt_scanner_dev_mm: float
     wjnt_max_rot_dev_deg: float
+    rs_world_min_j5_deg: float | None = None
+    slerp_min_j5_deg: float | None = None
+    mid_limit_axes: tuple[str, ...] = ()
+    wjnt_mid_limit_axes: tuple[str, ...] = ()
+    turn_mismatch_deg: tuple[float, float] = (0.0, 0.0)
+    needs_wjnt_reason: str | None = None
 
 
 def _axis_angle_rad(rel: np.ndarray) -> tuple[np.ndarray | None, float]:
@@ -759,6 +765,52 @@ def _slerp_rotation(r0: np.ndarray, r1: np.ndarray, t: float) -> np.ndarray:
     if axis is None or abs(angle) < 1e-12:  # 状态：无相对旋转直接返回起点
         return np.asarray(r0, dtype=float).copy()
     return np.asarray(r0, dtype=float) @ _rodrigues(axis, angle * float(t))
+
+
+def _rs_world_z_rotation(r0: np.ndarray, r1: np.ndarray, t: float) -> np.ndarray:
+    """RS WORLD 双角姿态插补：先对齐接近轴 Z，再绕局部 Z 补自转角。"""
+    mat0 = np.asarray(r0, dtype=float)
+    mat1 = np.asarray(r1, dtype=float)
+    tt = float(t)
+    z0 = mat0[:, 2]
+    z1 = mat1[:, 2]
+    cross = np.cross(z0, z1)
+    norm = float(np.linalg.norm(cross))
+    dot = float(np.clip(np.dot(z0, z1), -1.0, 1.0))
+    if norm < 1e-9:  # 状态：接近轴共线，区分反向翻转与同向零旋转
+        if dot < 0.0:
+            axis: np.ndarray | None = mat0[:, 0]
+            angle = math.pi
+        else:
+            axis = None
+            angle = 0.0
+    else:  # 状态：沿大圆最短路径旋转接近轴
+        axis = cross / norm
+        angle = math.atan2(norm, dot)
+    if axis is None:  # 状态：接近轴已同向，无需中间旋转
+        r_mid = np.eye(3, dtype=float)
+    else:
+        r_mid = _rodrigues(axis, angle * tt)
+    r_aligned = r_mid @ mat0
+    rel = r_aligned.T @ mat1
+    phi = math.atan2(float(rel[1, 0]), float(rel[0, 0]))
+    return r_aligned @ _rodrigues(np.array([0.0, 0.0, 1.0], dtype=float), phi * tt)
+
+
+def _limit_axis_tags(warnings: Sequence[str]) -> list[str]:
+    """从 check_joint_limits 告警中提取轴标签，去重保序。"""
+    tags: list[str] = []
+    for msg in warnings:
+        if "互锁" in msg:  # 状态：互锁告警归为统一标签
+            tag = "J2/J3互锁"
+        else:
+            match = re.search(r"(J[1-6])=", msg)
+            if match is None:
+                continue
+            tag = match.group(1)
+        if tag not in tags:
+            tags.append(tag)
+    return tags
 
 
 def _solve_wjnt_j123(
@@ -826,13 +878,13 @@ def analyze_linear_segment_singularity(
     joints_b: Sequence[float],
     model: RobotModel,
     *,
-    steps: int = 25,
+    steps: int = 40,
     uframe_xyzwpr: Sequence[float] | None = None,
     utool_xyzwpr: Sequence[float] | None = None,
     scanner_offset_mm: Sequence[float] = DEFAULT_SCANNER_OFFSET_MM,
     singularity_threshold_deg: float = 5.0,
 ) -> LinearSegmentSingularity:
-    """检测 L 直线段中段腕部奇异点并仿真 WJNT 相对 SLERP 的偏差。"""
+    """检测 L 直线段中段奇异、中段超限与转腕反向并仿真 WJNT 偏差。"""
     ja = [float(v) for v in joints_a]
     jb = [float(v) for v in joints_b]
     if len(ja) != 6 or len(jb) != 6:  # 状态：关节数不足直接报错
@@ -852,73 +904,135 @@ def analyze_linear_segment_singularity(
     cfg = fka.config
     fl0 = np.asarray(fka.xyz_mm, dtype=float)
     fl1 = np.asarray(fkb.xyz_mm, dtype=float)
-    prev_joints: Sequence[float] | None = ja_t
-    min_abs_j5 = abs(float(ja_t[4]))
-    min_t = 0.0
     span_steps = max(1, int(steps))
+    endpoint_tags: set[str] = set(_limit_axis_tags(check_joint_limits(ja_t, model)))
+    endpoint_tags.update(_limit_axis_tags(check_joint_limits(jb_t, model)))
+    rs_prev = list(ja_t)
+    sl_prev = list(ja_t)
+    rs_min = abs(float(ja_t[4]))
+    sl_min = abs(float(ja_t[4]))
+    rs_min_t = 0.0
+    sl_min_t = 0.0
+    rs_end: tuple[float, ...] | None = None
+    sl_end: tuple[float, ...] | None = None
+    mid_tags: list[str] = []
     for i in range(span_steps + 1):
         t = i / span_steps
         pos_arr = fl0 + (fl1 - fl0) * t
         pos = (float(pos_arr[0]), float(pos_arr[1]), float(pos_arr[2]))
-        rot = _slerp_rotation(fka.rotation, fkb.rotation, t)
-        wpr = rot_to_wpr(rot, reference_wpr=fka.wpr_deg)
-        try:
-            ik = inverse_kinematics(
-                pos,
-                wpr,
-                cfg,
-                model,
-                uframe_xyzwpr=uframe_xyzwpr,
-                utool_xyzwpr=utool_xyzwpr,
-                prev_joints_deg=prev_joints,
+        for path in ("rs", "slerp"):
+            rot = (
+                _rs_world_z_rotation(fka.rotation, fkb.rotation, t)
+                if path == "rs"
+                else _slerp_rotation(fka.rotation, fkb.rotation, t)
             )
-        except KinematicsError:  # 状态：不可达采样点忽略继续
+            wpr = rot_to_wpr(rot, reference_wpr=fka.wpr_deg)
+            prev = rs_prev if path == "rs" else sl_prev
+            try:
+                ik = inverse_kinematics(
+                    pos,
+                    wpr,
+                    cfg,
+                    model,
+                    uframe_xyzwpr=uframe_xyzwpr,
+                    utool_xyzwpr=utool_xyzwpr,
+                    prev_joints_deg=prev,
+                )
+            except KinematicsError:  # 状态：不可达采样点忽略继续
+                continue
+            jc = [float(v) for v in ik.joints_deg]
+            for ax in (3, 5):  # 状态：J4/J6 沿路径连续解绕
+                while jc[ax] - prev[ax] > 180.0:
+                    jc[ax] -= 360.0
+                while jc[ax] - prev[ax] < -180.0:
+                    jc[ax] += 360.0
+            if path == "rs":
+                rs_prev = jc
+                if abs(jc[4]) < rs_min:
+                    rs_min = abs(jc[4])
+                    rs_min_t = t
+                if i == span_steps:
+                    rs_end = tuple(jc)
+            else:
+                sl_prev = jc
+                if abs(jc[4]) < sl_min:
+                    sl_min = abs(jc[4])
+                    sl_min_t = t
+                if i == span_steps:
+                    sl_end = tuple(jc)
+            if 1 <= i <= span_steps - 1:  # 状态：收集中段新增越限轴
+                for tag in _limit_axis_tags(check_joint_limits(jc, model)):
+                    if tag not in endpoint_tags and tag not in mid_tags:
+                        mid_tags.append(tag)
+
+    if rs_min <= sl_min:  # 状态：取两条路径中更小的 |J5|
+        min_abs_j5 = rs_min
+        min_t = rs_min_t
+    else:
+        min_abs_j5 = sl_min
+        min_t = sl_min_t
+
+    err_j4_candidates: list[float] = []
+    err_j6_candidates: list[float] = []
+    for end_j in (rs_end, sl_end):
+        if end_j is None:
             continue
-        prev_joints = ik.joints_deg
-        abs_j5 = abs(float(ik.joints_deg[4]))
-        if abs_j5 < min_abs_j5:  # 状态：记录整段最小 |J5| 与位置
-            min_abs_j5 = abs_j5
-            min_t = t
+        err_j4_candidates.append(float(end_j[3]) - float(jb_t[3]))
+        err_j6_candidates.append(float(end_j[5]) - float(jb_t[5]))
+    err_j4 = max(err_j4_candidates, key=abs) if err_j4_candidates else 0.0
+    err_j6 = max(err_j6_candidates, key=abs) if err_j6_candidates else 0.0
+    max_turn_err = max(abs(err_j4), abs(err_j6))
+    turn_mismatch = (float(err_j4), float(err_j6))
 
-    if min_abs_j5 >= float(singularity_threshold_deg):  # 状态：未命中奇异阈值不仿真
-        return LinearSegmentSingularity(
-            min_abs_j5_deg=float(min_abs_j5),
-            min_t=float(min_t),
-            wjnt_flange_dev_mm=0.0,
-            wjnt_scanner_dev_mm=0.0,
-            wjnt_max_rot_dev_deg=0.0,
-        )
-
-    off = np.asarray(scanner_offset_mm, dtype=float)
-    wjnt_steps = 20
-    init_j123 = (ja_t[0], ja_t[1], ja_t[2])
+    need_wjnt_sim = (
+        min_abs_j5 < float(singularity_threshold_deg)
+        or bool(mid_tags)
+        or max_turn_err > 30.0
+    )
     max_flange_dev = 0.0
     max_scanner_dev = 0.0
     max_rot_dev = 0.0
-    for i in range(wjnt_steps + 1):
-        t = i / wjnt_steps
-        target = fl0 + (fl1 - fl0) * t
-        wrist = tuple(
-            ja_t[k] + (jb_t[k] - ja_t[k]) * t for k in (3, 4, 5)
-        )
-        joints_w = _solve_wjnt_j123(
-            target, wrist, init_j123, model, cfg, iterations=6
-        )
-        if joints_w is None:  # 状态：不可达采样点忽略继续
-            continue
-        init_j123 = (joints_w[0], joints_w[1], joints_w[2])
-        fkw = forward_kinematics(
-            joints_w, model, uframe_xyzwpr=uframe_xyzwpr, utool_xyzwpr=utool_xyzwpr
-        )
-        fl_w = np.asarray(fkw.xyz_mm, dtype=float)
-        rot_s = _slerp_rotation(fka.rotation, fkb.rotation, t)
-        max_flange_dev = max(max_flange_dev, float(np.linalg.norm(fl_w - target)))
-        sc_w = fl_w + fkw.rotation @ off
-        sc_s = target + rot_s @ off
-        max_scanner_dev = max(max_scanner_dev, float(np.linalg.norm(sc_w - sc_s)))
-        max_rot_dev = max(
-            max_rot_dev, float(rotation_angle_deg(fkw.rotation, rot_s))
-        )
+    wjnt_tags: list[str] = []
+    if need_wjnt_sim:  # 状态：按需执行 WJNT 仿真与中段限位复查
+        off = np.asarray(scanner_offset_mm, dtype=float)
+        wjnt_steps = 20
+        init_j123 = (ja_t[0], ja_t[1], ja_t[2])
+        for i in range(wjnt_steps + 1):
+            t = i / wjnt_steps
+            target = fl0 + (fl1 - fl0) * t
+            wrist = tuple(
+                ja_t[k] + (jb_t[k] - ja_t[k]) * t for k in (3, 4, 5)
+            )
+            joints_w = _solve_wjnt_j123(
+                target, wrist, init_j123, model, cfg, iterations=6
+            )
+            if joints_w is None:  # 状态：不可达采样点忽略继续
+                continue
+            init_j123 = (joints_w[0], joints_w[1], joints_w[2])
+            for tag in _limit_axis_tags(check_joint_limits(joints_w, model)):
+                if tag not in wjnt_tags:
+                    wjnt_tags.append(tag)
+            fkw = forward_kinematics(
+                joints_w, model, uframe_xyzwpr=uframe_xyzwpr, utool_xyzwpr=utool_xyzwpr
+            )
+            fl_w = np.asarray(fkw.xyz_mm, dtype=float)
+            rot_s = _slerp_rotation(fka.rotation, fkb.rotation, t)
+            max_flange_dev = max(max_flange_dev, float(np.linalg.norm(fl_w - target)))
+            sc_w = fl_w + fkw.rotation @ off
+            sc_s = target + rot_s @ off
+            max_scanner_dev = max(max_scanner_dev, float(np.linalg.norm(sc_w - sc_s)))
+            max_rot_dev = max(
+                max_rot_dev, float(rotation_angle_deg(fkw.rotation, rot_s))
+            )
+
+    if min_abs_j5 < 4.0:  # 状态：按优先级判定需补 WJNT 的原因
+        reason: str | None = "SINGULARITY"
+    elif max_turn_err > 30.0:
+        reason = "TURN_REVERSAL"
+    elif mid_tags and not wjnt_tags:
+        reason = "MID_LIMIT"
+    else:
+        reason = None
 
     return LinearSegmentSingularity(
         min_abs_j5_deg=float(min_abs_j5),
@@ -926,6 +1040,12 @@ def analyze_linear_segment_singularity(
         wjnt_flange_dev_mm=float(max_flange_dev),
         wjnt_scanner_dev_mm=float(max_scanner_dev),
         wjnt_max_rot_dev_deg=float(max_rot_dev),
+        rs_world_min_j5_deg=float(rs_min),
+        slerp_min_j5_deg=float(sl_min),
+        mid_limit_axes=tuple(mid_tags),
+        wjnt_mid_limit_axes=tuple(wjnt_tags),
+        turn_mismatch_deg=turn_mismatch,
+        needs_wjnt_reason=reason,
     )
 
 

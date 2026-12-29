@@ -147,6 +147,7 @@ def test_gui_self_test_with_conversion(tmp_path):
     assert "GUI_SELF_TEST_OK" in proc.stdout
     assert (out / "joint" / "GUITEST1.LS").exists()
     assert (out / "125l" / "GUITEST1.LS").exists()
+    assert (out / "tp" / "GUITEST1.tp").exists()
     assert (out / "conversion_report.csv").exists()
 
 
@@ -229,6 +230,50 @@ def test_auto_repair_toggle_default_and_strategy(app):
     app.auto_repair_var.set(True)
     app._refresh_strategy_text()
     assert app.build_convert_options().auto_repair_limits is True
+
+
+def test_emit_tp_toggle_default_and_strategy(app):
+    assert app.emit_tp_var.get() is True
+    assert "直接编译 .TP 开启" in app.strategy_var.get()
+
+    app.emit_tp_var.set(False)
+    app._refresh_strategy_text()
+    assert "直接编译 .TP 关闭" in app.strategy_var.get()
+    app.emit_tp_var.set(True)
+    app._refresh_strategy_text()
+    assert "直接编译 .TP 开启" in app.strategy_var.get()
+
+
+def test_gui_tp_report_success_and_error_display(app, tmp_path):
+    src = _write_sample(tmp_path / "ok" / "GUITEST1.LS", _sample_ls("GUITEST1"))
+    ok_report = convert_path(src, tmp_path / "out_ok", app.build_convert_options(), emit_tp=True)
+    assert ok_report.emit_tp is True
+    assert ok_report.total_tp_compiled == 1
+    assert ok_report.total_tp_failed == 0
+    app._populate_report(ok_report)
+    summary = app.detail_text.get("1.0", "end")
+    assert "TP 编译:" in summary
+    assert ".TP" in app.verdict_desc_var.get()
+    children = app.tree.get_children()
+    assert app.tree.item(children[0], "values")[-1] == "通过"
+    app.tree.selection_set(children[0])
+    app._on_tree_select()
+    assert "TP 输出:" in app.detail_text.get("1.0", "end")
+    assert "已编译 .TP" in app.file_verdict_var.get()
+
+    bad_src = _write_sample(tmp_path / "bad" / "LONGNAME.LS", _sample_ls("LONGPROGNAME"))
+    bad_report = convert_path(
+        bad_src, tmp_path / "out_bad", app.build_convert_options(), emit_tp=True, tp_strict=True
+    )
+    assert bad_report.total_tp_failed == 1
+    app._populate_report(bad_report)
+    children = app.tree.get_children()
+    assert app.tree.item(children[0], "values")[-1] == "TP编译失败"
+    assert "禁止拷贝上机" in app.verdict_title_var.get()
+    app.tree.selection_set(children[0])
+    app._on_tree_select()
+    assert "TP 编译失败" in app.file_verdict_var.get()
+    assert "TP 编译错误" in app.detail_text.get("1.0", "end")
 
 
 def test_rail_sign_option(app):

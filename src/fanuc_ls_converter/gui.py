@@ -245,6 +245,9 @@ class ConverterApp:
         self.convert_joint_var = tk.BooleanVar(value=False)
         self.preserve_pulses_var = tk.BooleanVar(value=True)
         self.auto_repair_var = tk.BooleanVar(value=True)
+        self.emit_tp_var = tk.BooleanVar(value=True)
+        self.rgx_path_var = tk.StringVar()
+        self.tp_strict_var = tk.BooleanVar(value=False)
         self.rail_sign_var = tk.StringVar(value="+1.0")
         self.report_var = tk.BooleanVar(value=True)
         self.source_model_var = tk.StringVar(value="210F")
@@ -379,6 +382,13 @@ class ConverterApp:
             checks,
             text="自动修正超限点",
             variable=self.auto_repair_var,
+            command=self._refresh_strategy_text,
+            style="Card.TCheckbutton",
+        ).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(
+            checks,
+            text="直接编译 .TP",
+            variable=self.emit_tp_var,
             command=self._refresh_strategy_text,
             style="Card.TCheckbutton",
         ).pack(side="left", padx=(0, 14))
@@ -573,6 +583,37 @@ class ConverterApp:
             font=("Microsoft YaHei UI", 9),
         ).pack(side="left")
 
+        tp_row = tk.Frame(adv_body, bg="#F8FAFC")
+        tp_row.pack(fill="x", pady=4)
+        tk.Label(tp_row, text="RGX 配置", bg="#F8FAFC", fg=TEXT_MAIN).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Entry(tp_row, textvariable=self.rgx_path_var, width=32).pack(
+            side="left", padx=(0, 8)
+        )
+        make_action_button(
+            tp_row,
+            "浏览...",
+            self._choose_rgx_file,
+            kind="secondary",
+            font=("Microsoft YaHei UI", 9),
+            padx=10,
+            pady=2,
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            tp_row,
+            text="TP 严格校验",
+            variable=self.tp_strict_var,
+            style="Subtle.TCheckbutton",
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            tp_row,
+            text="留空使用内置 125L+GP3 配置",
+            bg="#F8FAFC",
+            fg=TEXT_MUTED,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left")
+
         tk.Label(
             adv_body,
             textvariable=self.strategy_var,
@@ -585,6 +626,7 @@ class ConverterApp:
 
         self.mode_var.trace_add("write", lambda *_a: self._refresh_strategy_text())
         self.report_var.trace_add("write", lambda *_a: self._refresh_strategy_text())
+        self.emit_tp_var.trace_add("write", lambda *_a: self._refresh_strategy_text())
 
         # ------- 临时进度行：仅转换期间出现 -------
         self.progress_frame = tk.Frame(inner, bg=BG_CARD)
@@ -1153,9 +1195,10 @@ class ConverterApp:
         repair_text = (
             "自动调整超限点(L1/L2)开启" if self.auto_repair_var.get() else "自动调整超限点关闭"
         )
+        tp_text = "直接编译 .TP 开启" if self.emit_tp_var.get() else "直接编译 .TP 关闭"
         self.strategy_var.set(
             f"当前转换策略：{src_name} >> {dst_name}  |  {pulse_text}  |  {mode_text}"
-            f"  |  {report_text}  |  {repair_text}"
+            f"  |  {report_text}  |  {repair_text}  |  {tp_text}"
         )
 
     # ------- 路径选择与预填 -------
@@ -1213,6 +1256,16 @@ class ConverterApp:
         if path:  # 状态：手工指定输出后不再自动覆盖
             self._auto_output = None
             self.output_var.set(path)
+
+    def _choose_rgx_file(self) -> None:
+        """选择 .rgx 站点配置文件。"""
+        path = filedialog.askopenfilename(
+            title="选择 RGX 配置",
+            filetypes=[("RGX 配置", "*.rgx"), ("所有文件", "*.*")],
+            initialdir=self._dialog_initial_dir(),
+        )
+        if path:  # 状态：取消选择不改动界面
+            self.rgx_path_var.set(path)
 
     # ------- 设置与同步构建 ConvertOptions -------
 
@@ -1304,6 +1357,13 @@ class ConverterApp:
         emit_target = mode in ("both", "cart")
         recursive = bool(self.recursive_var.get())
         write_report = bool(self.report_var.get())
+        emit_tp = bool(self.emit_tp_var.get())
+        rgx_raw = self.rgx_path_var.get().strip().strip('"')
+        rgx_path = Path(rgx_raw) if rgx_raw else None
+        tp_strict = bool(self.tp_strict_var.get())
+        if emit_tp and rgx_path is not None and not rgx_path.is_file():  # 状态：指定的 RGX 必须存在
+            messagebox.showerror("RGX 文件不存在", str(rgx_path))
+            return
         out_dir = Path(output_raw)
 
         self._converting = True
@@ -1320,7 +1380,18 @@ class ConverterApp:
         self._show_detail([("ok", f"开始转换: {src_path} -> {out_dir}")])
         worker = threading.Thread(
             target=self._convert_worker,
-            args=(src_path, out_dir, options, emit_joint, emit_target, recursive, write_report),
+            args=(
+                src_path,
+                out_dir,
+                options,
+                emit_joint,
+                emit_target,
+                recursive,
+                write_report,
+                emit_tp,
+                rgx_path,
+                tp_strict,
+            ),
             daemon=True,
         )
         worker.start()
@@ -1334,6 +1405,9 @@ class ConverterApp:
         emit_target: bool,
         recursive: bool,
         write_report: bool,
+        emit_tp: bool = False,
+        rgx_path: Path | None = None,
+        tp_strict: bool = False,
     ) -> None:
         """后台线程跑转换，禁止直接触碰 Tk 控件，全部经 root.after 回主线程。"""
         try:
@@ -1345,6 +1419,9 @@ class ConverterApp:
                 emit_target=emit_target,
                 recursive=recursive,
                 write_report=write_report,
+                emit_tp=emit_tp,
+                rgx_path=rgx_path,
+                tp_strict=tp_strict,
                 progress_callback=self._worker_progress,
             )
         except Exception as exc:  # 状态：异常回传主线程提示
@@ -1407,13 +1484,16 @@ class ConverterApp:
             if res.failed_count > 0 or res.errors:  # 状态：存在失败点标红状态
                 status = "失败"
                 key = "fail"
+            elif rec.tp_error:  # 状态：TP 编译失败标红状态
+                status = "TP编译失败"
+                key = "fail"
             elif res.risk_high_count > 0:  # 状态：无失败但含高风险点标黄状态
                 status = "含高风险"
                 key = "warn"
             elif res.repaired_l1_count + res.repaired_l2_count + res.wjnt_patched_count > 0:  # 状态：已自动修正标黄状态
                 status = "已自动修正"
                 key = "warn"
-            elif res.warnings:  # 状态：仅告警标黄状态
+            elif res.warnings or rec.tp_warnings:  # 状态：仅告警标黄状态
                 status = "需留意"
                 key = "warn"
             else:
@@ -1484,6 +1564,14 @@ class ConverterApp:
             ),
             ("ok", f"告警条数: {report.total_warnings} | 错误条数: {report.total_errors}"),
         ]
+        if report.emit_tp:  # 状态：开启 TP 编译时追加编译统计
+            tp_tag = "err" if report.total_tp_failed > 0 else "ok"
+            lines.append(
+                (
+                    tp_tag,
+                    f"TP 编译: 成功 {report.total_tp_compiled} 份 | 失败 {report.total_tp_failed} 份",
+                )
+            )
         if report.total_risk_high > 0:  # 状态：逐文件输出高风险点号列表供现场核对
             for rec in report.files:
                 if rec.result.high_risk_points:
@@ -1502,18 +1590,24 @@ class ConverterApp:
             lines.append(("warn", "--- 跳过日志列表 ---"))
             for item in report.skipped_files:
                 lines.append(("warn", f"  {item}"))
-        if report.total_warnings > 0:  # 状态：汇总全部告警明细
+        has_tp_warnings = any(rec.tp_warnings for rec in report.files)
+        has_tp_errors = any(rec.tp_error for rec in report.files)
+        if report.total_warnings > 0 or has_tp_warnings:  # 状态：汇总全部告警明细
             lines.append(("warn", "--- 告警明细 ---"))
             for rec in report.files:
                 for msg in rec.result.warnings:
                     lines.append(("warn", f"  [{rec.relative_path}] {msg}"))
+                for msg in rec.tp_warnings:
+                    lines.append(("warn", f"  [{rec.relative_path}] TP: {msg}"))
         else:
             lines.append(("ok", "无告警"))
-        if report.total_errors > 0:  # 状态：汇总全部错误明细
+        if report.total_errors > 0 or has_tp_errors:  # 状态：汇总全部错误明细
             lines.append(("err", "--- 错误明细 ---"))
             for rec in report.files:
                 for msg in rec.result.errors:
                     lines.append(("err", f"  [{rec.relative_path}] {msg}"))
+                if rec.tp_error:
+                    lines.append(("err", f"  [{rec.relative_path}] TP: {rec.tp_error}"))
         else:
             lines.append(("ok", "无错误"))
         self._batch_summary_lines = lines
@@ -1523,6 +1617,9 @@ class ConverterApp:
         """刷新中文结论横幅配色与文案。"""
         pass_files, warn_files, fail_files, total_files = self._row_counts()
         repaired_total = report.total_repaired_l1 + report.total_repaired_l2
+        tp_note = ""
+        if report.emit_tp and report.total_tp_compiled > 0:  # 状态：说明已同步编译生成 TP
+            tp_note = f"已同步编译生成 {report.total_tp_compiled} 份 .TP 文件。"
         self._update_filter_button_texts()
 
         if total_files == 0:  # 状态：未发现可转换文件
@@ -1534,9 +1631,14 @@ class ConverterApp:
         elif fail_files > 0:  # 状态：存在失败程序禁止上机
             state = "fail"
             bg, border = RED_BG, RED_BORDER
-            self.verdict_title_var.set(
-                f"转换未全部通过：{fail_files} 份程序存在失败点位，禁止拷贝上机"
-            )
+            if report.emit_tp and report.total_tp_failed > 0:  # 状态：含 TP 编译失败时明确提示
+                self.verdict_title_var.set(
+                    f"转换未全部通过：{fail_files} 份程序存在失败点位或 TP 编译失败，禁止拷贝上机"
+                )
+            else:
+                self.verdict_title_var.set(
+                    f"转换未全部通过：{fail_files} 份程序存在失败点位，禁止拷贝上机"
+                )
             self.verdict_desc_var.set(
                 f"共处理 {total_files} 份程序（通过 {pass_files} 份，需留意 {warn_files} 份，"
                 f"失败 {fail_files} 份），请勿直接上机。"
@@ -1557,6 +1659,7 @@ class ConverterApp:
                 if report.total_wjnt_patched > 0:
                     desc += f" / WJNT {report.total_wjnt_patched} 处"
                 desc += "；请低速确认腕部与扫描球间隙后再上机。"
+                desc += tp_note
                 self.verdict_desc_var.set(desc)
             elif repaired_total > 0:
                 self.verdict_title_var.set(
@@ -1569,6 +1672,7 @@ class ConverterApp:
                 if report.total_wjnt_patched > 0:
                     desc += f"，WJNT 避奇异 {report.total_wjnt_patched} 处"
                 desc += "，建议首次上机调低倍率确认轨迹。"
+                desc += tp_note
                 self.verdict_desc_var.set(desc)
             elif report.total_wjnt_patched > 0:  # 状态：仅 WJNT 补丁时说明避奇异处理
                 self.verdict_title_var.set(
@@ -1576,13 +1680,14 @@ class ConverterApp:
                 )
                 self.verdict_desc_var.set(
                     "程序无错误，L 段近奇异处已自动追加 WJNT 避免 SRVO-114，建议首次上机调低倍率确认。"
+                    + tp_note
                 )
             else:
                 self.verdict_title_var.set(
                     f"全部 {total_files} 份程序已生成（含 {warn_files} 份提醒）"
                 )
                 self.verdict_desc_var.set(
-                    "程序无错误，部分点位含限位或指令提醒，建议首次上机调低倍率确认。"
+                    "程序无错误，部分点位含限位或指令提醒，建议首次上机调低倍率确认。" + tp_note
                 )
             self.progress_bar.set_tone("warn")
         else:  # 状态：全部通过可直接上机
@@ -1592,7 +1697,7 @@ class ConverterApp:
                 f"转换全部成功（共 {total_files} 份程序 / {report.total_points} 个点位）"
             )
             self.verdict_desc_var.set(
-                "所有点位均通过运动学校验且无异常提醒，可直接拷贝至机器人使用。"
+                "所有点位均通过运动学校验且无异常提醒，可直接拷贝至机器人使用。" + tp_note
             )
             self.progress_bar.set_tone("pass")
 
@@ -1695,6 +1800,12 @@ class ConverterApp:
                 f"{rec.relative_path}：该程序转换未通过（失败点位 {res.failed_count} 个），禁止拷贝上机；"
                 "请联系工程师展开技术日志排查。"
             )
+        elif rec.tp_error:  # 状态：TP 编译失败标红禁止上机
+            bg, border, fg = RED_BG, RED_BORDER, "#991B1B"
+            text = (
+                f"{rec.relative_path}：TP 编译失败（{rec.tp_error}），禁止拷贝上机；"
+                "请联系工程师核查后再处理。"
+            )
         elif res.risk_high_count > 0:  # 状态：无失败但含高风险点用琥珀色醒目提示
             bg, border, fg = AMBER_BG, AMBER_BORDER, "#92400E"
             shown = list(res.high_risk_points[:8])
@@ -1729,6 +1840,8 @@ class ConverterApp:
             text = (
                 f"{rec.relative_path}：检验通过（共 {res.point_count} 个点位，全部正常），可直接拷贝到机器人使用。"
             )
+            if rec.tp_out:  # 状态：已编译 TP 时补充说明
+                text += f" 已编译 .TP：{rec.tp_out}"
         self.file_verdict_frame.configure(bg=bg, highlightbackground=border)
         self.file_verdict_label.configure(bg=bg, fg=fg)
         self.file_verdict_var.set(text)
@@ -1763,6 +1876,7 @@ class ConverterApp:
             ),
             ("ok", f"关节版输出: {rec.joint_out or '未写出'}"),
             ("ok", f"125L 笛卡尔输出: {rec.target_out or '未写出'}"),
+            ("ok", f"TP 输出: {rec.tp_out or '未写出'}"),
         ]
         if res.warnings:  # 状态：逐条列出告警
             lines.append(("warn", f"告警 {len(res.warnings)} 条:"))
@@ -1776,6 +1890,12 @@ class ConverterApp:
                 lines.append(("err", f"  {msg}"))
         else:
             lines.append(("ok", "无错误"))
+        if rec.tp_warnings:  # 状态：逐条列出 TP 编译告警
+            lines.append(("warn", f"TP 编译告警 {len(rec.tp_warnings)} 条:"))
+            for msg in rec.tp_warnings:
+                lines.append(("warn", f"  {msg}"))
+        if rec.tp_error:  # 状态：展示 TP 编译错误
+            lines.append(("err", f"TP 编译错误: {rec.tp_error}"))
         if res.high_risk_points:  # 状态：列出高风险点号清单供核对
             lines.append(
                 (
@@ -2023,10 +2143,15 @@ def _run_self_test(args: list[str]) -> int:
                 input_arg,
                 out_dir,
                 options,
+                emit_tp=True,
                 progress_callback=lambda done, total, name: events.append((done, total, name)),
             )
             if not report.files:  # 状态：转换结果为空视为失败
                 raise RuntimeError("转换结果为空")
+            if report.total_tp_compiled < 1:  # 状态：自检必须编出至少一份 TP
+                raise RuntimeError("TP 编译结果为空")
+            if report.total_tp_failed != 0:  # 状态：自检不允许 TP 编译失败
+                raise RuntimeError("TP 编译失败")
             if not events:  # 状态：进度回调未触发视为失败
                 raise RuntimeError("进度回调未触发")
     except Exception as exc:  # 状态：自检失败输出诊断并返回非零

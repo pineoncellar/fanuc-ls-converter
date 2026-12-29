@@ -22,7 +22,7 @@ if (-not (Test-Path $iconPath)) {  # 状态：图标缺失时终止构建
 }
 
 # 1) 单文件版：通过 "--runtime-tmpdir=." 在同级目录解压临时 _MEI*，完全不依赖系统 %TEMP%
-uv run pyinstaller --noconfirm --clean --onefile --windowed "--runtime-tmpdir=." --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter --paths src --collect-submodules fanuc_ls_converter scripts/run_gui.py
+uv run pyinstaller --noconfirm --clean --onefile --windowed "--runtime-tmpdir=." --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter --paths src --collect-submodules fanuc_ls_converter --collect-submodules fanuc_ls2tp scripts/run_gui.py
 if ($LASTEXITCODE -ne 0) {  # 状态：构建命令失败直接透传退出码
     exit $LASTEXITCODE
 }
@@ -30,7 +30,7 @@ $specPath = Join-Path $projectRoot "FANUC-LS-Converter.spec"
 if (Test-Path $specPath) { Remove-Item $specPath -Force }  # 状态：清理生成的 spec 文件
 
 # 2) 绿色目录版：免解压、运行时完全不创建任何临时目录
-uv run pyinstaller --noconfirm --clean --onedir --windowed --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter-portable --paths src --collect-submodules fanuc_ls_converter scripts/run_gui.py
+uv run pyinstaller --noconfirm --clean --onedir --windowed --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter-portable --paths src --collect-submodules fanuc_ls_converter --collect-submodules fanuc_ls2tp scripts/run_gui.py
 if ($LASTEXITCODE -ne 0) {  # 状态：构建命令失败直接透传退出码
     exit $LASTEXITCODE
 }

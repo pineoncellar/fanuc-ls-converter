@@ -12,6 +12,7 @@ from .converter import (
     FileConversionRecord,
     FileConversionResult,
     PointReport,
+    compile_ls_text_to_tp,
     convert_ls_text,
     convert_path,
 )
@@ -62,6 +63,7 @@ __all__ = [
     "FileConversionRecord",
     "FileConversionResult",
     "PointReport",
+    "compile_ls_text_to_tp",
     "convert_ls_text",
     "convert_path",
     "DEFAULT_SCANNER_OFFSET_MM",

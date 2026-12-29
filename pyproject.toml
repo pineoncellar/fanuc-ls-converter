@@ -9,7 +9,11 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.4.6",
+    "fanuc-ls2tp",
 ]
+
+[tool.uv.sources]
+fanuc-ls2tp = { git = "https://github.com/pineoncellar/fanuc-ls2tp.git", rev = "7a992c3" }
 
 [project.scripts]
 fanuc-ls-converter = "fanuc_ls_converter:main"

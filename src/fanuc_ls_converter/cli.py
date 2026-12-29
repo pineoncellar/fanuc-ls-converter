@@ -82,6 +82,26 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     convert.add_argument("-r", "--recursive", action="store_true", help="目录模式递归子目录")
     convert.add_argument("--no-report", action="store_true", help="不写出 JSON/CSV 报告")
+    convert.add_argument(
+        "--emit-tp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="转换后通过 fanuc-ls2tp 直接编译输出二进制 .TP 文件",
+    )
+    convert.add_argument(
+        "--tp-out", type=Path, default=None, help="单文件模式 .TP 输出路径"
+    )
+    convert.add_argument(
+        "--rgx",
+        type=Path,
+        default=None,
+        help="可选 ROBOGUIDE .rgx 配置文件，缺省使用内置 125L+GP3 配置",
+    )
+    convert.add_argument(
+        "--tp-strict",
+        action="store_true",
+        help="严格校验程序名长度与 GP3 限位，超限则中止该文件 TP 编译",
+    )
 
     subparsers.add_parser("verify", help="运行基准点精度校验并打印结果")
     return parser
@@ -121,6 +141,14 @@ def _print_convert_summary(report: BatchConversionReport, only: str) -> None:
     print(f"告警条数: {report.total_warnings}")
     print(f"错误条数: {report.total_errors}")
     print(f"输出选择: {only}")
+    if report.emit_tp:  # 状态：开启 TP 编译时打印成功/失败统计与明细
+        print(f"TP 编译: 成功 {report.total_tp_compiled} / 失败 {report.total_tp_failed}")
+        for rec in report.files:
+            if rec.tp_error is not None:
+                print(f"  [{rec.relative_path}] TP 编译失败: {rec.tp_error}")
+        for rec in report.files:
+            for msg in rec.tp_warnings:
+                print(f"  [{rec.relative_path}] TP 告警: {msg}")
     if report.report_json is not None:
         print(f"JSON 报告: {report.report_json}")
     if report.report_csv is not None:
@@ -177,12 +205,18 @@ def _run_convert(args: argparse.Namespace) -> int:
             target_out=args.cart_out,
             recursive=args.recursive,
             write_report=not args.no_report,
+            emit_tp=args.emit_tp,
+            tp_out=args.tp_out,
+            rgx_path=args.rgx,
+            tp_strict=args.tp_strict,
         )
     except Exception as exc:  # 状态：运行异常转为退出码 1
         print(f"转换失败: {exc}", file=sys.stderr)
         return 1
     _print_convert_summary(report, args.only)
     if report.total_errors > 0 or report.total_failed > 0:  # 状态：存在点错误返回非零
+        return 1
+    if report.total_tp_failed > 0:  # 状态：存在 TP 编译失败返回非零
         return 1
     return 0
 
