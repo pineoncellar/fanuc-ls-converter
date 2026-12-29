@@ -17,8 +17,11 @@ _POINT_OPEN_RE = re.compile(r'(?m)^[ \t]*P\[(\d+)(?:\s*:\s*"([^"]*)")?\s*\]\s*\{
 _POINT_CLOSE_RE = re.compile(r"(?m)^[ \t]*\};")
 _GP_LABEL_RE = re.compile(r"(?m)^[ \t]*(GP(\d+)):")
 _GP1_LABEL_RE = re.compile(r"(?m)^[ \t]*GP1:[ \t]*(?:\r?\n)?")
+_GP3_LABEL_RE = re.compile(r"(?m)^[ \t]*GP3:[ \t]*(?:\r?\n)?")
+_GP3_J1_RE = re.compile(rf"(\bJ1\s*=)([ \t]*{_NUM})([ \t]*(mm|deg))")
 _GP_BODY_END_RE = re.compile(r"(?m)^[ \t]*(?:GP\d+:|};)")
-_MOTION_LINE_RE = re.compile(r"(?m)^[ \t]*\d+\s*:\s*([JLC])\s+([^\r\n]*)")
+_MOTION_LINE_RE = re.compile(r"(?m)^[ \t]*(\d+)\s*:\s*([JLC])\s+([^\r\n]*)")
+_WJNT_RE = re.compile(r"\bWJNT\b", re.IGNORECASE)
 
 # ------- 数据结构 -------
 
@@ -40,6 +43,16 @@ class GP1Block:
 
 
 @dataclass(frozen=True)
+class GP3Block:
+    """单个点的 GP3 组主体区间与 J1 外部轴解析结果。"""
+
+    span: tuple[int, int]
+    value_span: tuple[int, int]
+    value_mm: float | None
+    unit: str | None
+
+
+@dataclass(frozen=True)
 class PointBlock:
     """单个 P[n] 点位块。"""
 
@@ -48,6 +61,19 @@ class PointBlock:
     span: tuple[int, int]
     gp1: GP1Block | None
     other_groups: tuple[str, ...]
+    gp3: GP3Block | None = None
+
+
+@dataclass(frozen=True)
+class MotionLine:
+    """单条 J/L/C 运动行在全文中的位置与目标点信息。"""
+
+    line_no: int
+    cmd: str
+    point_index: int
+    span: tuple[int, int]
+    semicolon_pos: int
+    has_wjnt: bool
 
 
 @dataclass(frozen=True)
@@ -63,6 +89,7 @@ class LSProgram:
     mn_order: tuple[int, ...]
     point_motions: dict[int, tuple[str, ...]]
     points: tuple[PointBlock, ...]
+    motion_lines: tuple[MotionLine, ...] = ()
 
 
 # ------- 文件读写 -------
@@ -187,8 +214,33 @@ def _parse_gp1(span: tuple[int, int], body: str) -> GP1Block:
     )
 
 
+def _parse_gp3(index: int, block: str, abs_start: int) -> GP3Block | None:
+    """解析 GP3 主体中的 J1 外部轴数值与单位，未命中返回 None。"""
+    label_match = _GP3_LABEL_RE.search(block)
+    if label_match is None:  # 状态：无 GP3 组直接返回
+        return None
+    body_start = label_match.end()
+    end_match = _GP_BODY_END_RE.search(block, body_start)
+    body_end = end_match.start() if end_match is not None else len(block)
+    body = block[body_start:body_end]
+    num_match = _GP3_J1_RE.search(body)
+    if num_match is None:  # 状态：GP3 中未匹配到 J1 数值
+        return None
+    unit = num_match.group(4)
+    value_mm = float(num_match.group(2)) if unit == "mm" else None
+    return GP3Block(
+        span=(abs_start + body_start, abs_start + body_end),
+        value_span=(
+            abs_start + body_start + num_match.start(2),
+            abs_start + body_start + num_match.end(2),
+        ),
+        value_mm=value_mm,
+        unit=unit,
+    )
+
+
 def _parse_point(index: int, comment: str | None, block: str, abs_start: int) -> PointBlock:
-    """解析单个点位块内的 GP1 与其它运动组。"""
+    """解析单个点位块内的 GP1、GP3 与其它运动组。"""
     groups = _GP_LABEL_RE.findall(block)
     other_groups = tuple(name for name, _ in groups if name != "GP1")  # 状态：只记录其它运动组名
 
@@ -202,33 +254,43 @@ def _parse_point(index: int, comment: str | None, block: str, abs_start: int) ->
         span = (abs_start + body_start, abs_start + body_end)
         gp1 = _parse_gp1(span, body)
 
+    gp3 = _parse_gp3(index, block, abs_start)
+
     return PointBlock(
         index=index,
         comment=comment,
         span=(abs_start, abs_start + len(block)),
         gp1=gp1,
         other_groups=other_groups,
+        gp3=gp3,
     )
 
 
 # ------- 程序解析 -------
 
 
-def _parse_mn(text: str) -> tuple[tuple[int, ...], dict[int, tuple[str, ...]]]:
-    """提取 /MN 中的运动点顺序与各点被引用的指令类型。"""
+def _parse_mn(
+    text: str,
+) -> tuple[tuple[int, ...], dict[int, tuple[str, ...]], tuple[MotionLine, ...]]:
+    """提取 /MN 中的运动点顺序、指令类型与逐条运动行定位信息。"""
     mn_match = re.search(r"(?m)^/MN[ \t]*(?:\r?\n)?", text)
     if mn_match is None:  # 状态：无 /MN 段直接返回空
-        return ((), {})
-    rest = text[mn_match.end():]
+        return ((), {}, ())
+    body_start = mn_match.end()
+    rest = text[body_start:]
     next_sec = re.search(r"(?m)^/[A-Z]", rest)
-    body = rest[: next_sec.start()] if next_sec is not None else rest
+    body_len = next_sec.start() if next_sec is not None else len(rest)
+    body = rest[:body_len]
 
     order: list[int] = []
     seen: set[int] = set()
     motions: dict[int, tuple[str, ...]] = {}
+    motion_lines: list[MotionLine] = []
     for match in _MOTION_LINE_RE.finditer(body):
-        cmd = match.group(1)
-        for raw_idx in re.findall(r"P\[(\d+)(?::[^\]]*)?\]", match.group(2)):
+        line_text = match.group(0)
+        cmd = match.group(2)
+        refs = re.findall(r"P\[(\d+)(?::[^\]]*)?\]", match.group(3))
+        for raw_idx in refs:
             idx = int(raw_idx)
             if idx not in seen:  # 状态：首次出现决定运动顺序
                 seen.add(idx)
@@ -236,7 +298,23 @@ def _parse_mn(text: str) -> tuple[tuple[int, ...], dict[int, tuple[str, ...]]]:
             existing = motions.get(idx, ())
             if cmd not in existing:  # 状态：同类指令去重
                 motions[idx] = existing + (cmd,)
-    return (tuple(order), motions)
+        if not refs:  # 状态：PR[n] 等无 P[n] 目标的行不记入 motion_lines
+            continue
+        local_semicolon = line_text.find(";")
+        line_start = body_start + match.start()
+        motion_lines.append(
+            MotionLine(
+                line_no=int(match.group(1)),
+                cmd=cmd,
+                point_index=int(refs[-1]),
+                span=(line_start, body_start + match.end()),
+                semicolon_pos=(
+                    line_start + local_semicolon if local_semicolon >= 0 else -1
+                ),
+                has_wjnt=bool(_WJNT_RE.search(line_text)),
+            )
+        )
+    return (tuple(order), motions, tuple(motion_lines))
 
 
 def parse_ls(text: str, *, encoding: str = "ascii") -> LSProgram:
@@ -252,7 +330,7 @@ def parse_ls(text: str, *, encoding: str = "ascii") -> LSProgram:
         value = file_name_match.group(1).strip()
         file_name_attr = value if value else None
 
-    mn_order, point_motions = _parse_mn(text)
+    mn_order, point_motions, motion_lines = _parse_mn(text)
 
     pos_match = re.search(r"(?m)^/POS[ \t]*(?:\r?\n)?", text)
     points: list[PointBlock] = []
@@ -288,6 +366,7 @@ def parse_ls(text: str, *, encoding: str = "ascii") -> LSProgram:
         mn_order=mn_order,
         point_motions=point_motions,
         points=tuple(points),
+        motion_lines=motion_lines,
     )
 
 
@@ -339,6 +418,18 @@ def format_gp1_cartesian(
 
 
 # ------- 外科式替换 -------
+
+
+def patch_motion_line_wjnt(
+    text: str, line: MotionLine
+) -> tuple[tuple[int, int], str] | None:
+    """在运动行分号前插入 WJNT，保留原有行尾对齐空格。"""
+    if line.has_wjnt or line.semicolon_pos < 0:  # 状态：已有 WJNT 或无分号时幂等跳过
+        return None
+    pos = line.semicolon_pos
+    while pos > 0 and text[pos - 1] in " \t":  # 状态：回退跳过行尾空白定位插入点
+        pos -= 1
+    return ((pos, pos), " WJNT")
 
 
 def apply_replacements(

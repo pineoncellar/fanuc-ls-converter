@@ -13,6 +13,8 @@ import pytest
 
 from fanuc_ls_converter import (
     ConvertOptions,
+    check_joint_limits,
+    convert_ls_text,
     convert_path,
     forward_kinematics,
     get_model,
@@ -21,6 +23,7 @@ from fanuc_ls_converter import (
     read_ls_file,
     remap_joints_preserve_pulses,
 )
+from fanuc_ls_converter.kinematics import rotation_angle_deg, wpr_to_rot
 from fanuc_ls_converter.ls_io import (
     GP1Block,
     LSProgram,
@@ -38,6 +41,8 @@ EXPECTED_CSV_HEADERS = [
     "源文件", "相对路径", "程序名", "编码", "点数", "已转换", "保留", "失败",
     "最大IK位置误差(mm)", "最大IK姿态误差(deg)", "最大回代关节误差(deg)",
     "告警数", "错误数", "错误摘要", "关节版输出", "笛卡尔版输出",
+    "L1无损修复", "L2微调",
+    "WJNT补丁数", "高风险点数", "中风险点数", "低风险点数", "高风险点号清单",
 ]
 
 
@@ -227,18 +232,27 @@ def test_default_preserve_pulses_roundtrip_and_soft_limit_warning(tmp_path, caps
         tmp_path / "src" / "PULSETEST.LS", _build_single_cartesian_ls(source_joints)
     )
     out = tmp_path / "out_preserve"
-    code = main(["convert", str(src), "-o", str(out)])
+    code = main(["convert", str(src), "-o", str(out), "--no-auto-repair-limits"])
     captured = capsys.readouterr()
     assert code == 0
     assert "保脉冲换算: 开启" in captured.out
+    assert "超限自动调整: 关闭" in captured.out
+    assert "自动调整点数: L1 无损 0, L2 微调 0" in captured.out
     assert "超出软限位" in captured.out
 
     data = json.loads((out / "conversion_report.json").read_text(encoding="utf-8"))
     assert data["preserve_pulses"] is True
+    assert data["auto_repair_limits"] is False
+    assert data["repaired_l1_count"] == 0
+    assert data["repaired_l2_count"] == 0
     assert data["files"][0]["preserve_pulses"] is True
+    assert data["files"][0]["auto_repair_limits"] is False
     assert data["failed_count"] == 0
     point = data["files"][0]["points"][0]
     assert point["status"] == "converted"
+    assert point["repair_level"] is None
+    assert point["repair_detail"] is None
+    assert point["rail_delta_mm"] == 0.0
     assert point["roundtrip_joint_err_deg"] < 1e-4
     assert point["source_joints_deg"] is not None
     assert point["joints_deg"] is not None
@@ -246,7 +260,9 @@ def test_default_preserve_pulses_roundtrip_and_soft_limit_warning(tmp_path, caps
         source_joints, get_model("210F"), get_model("125L")
     )
     assert max(abs(a - b) for a, b in zip(point["joints_deg"], expected)) < 1e-2
+    assert check_joint_limits(point["joints_deg"], get_model("125L"))
     assert any("125L J2" in msg and "超出软限位" in msg for msg in point["warnings"])
+    assert all("自动调整" not in msg for msg in point["warnings"])
 
 
 def test_cli_no_preserve_pulses_reverts_same_joint_mode(tmp_path, capsys):
@@ -409,6 +425,390 @@ def test_cli_verify_and_invalid_input(tmp_path, capsys):
     code = main(["convert", str(not_tp), "-o", str(tmp_path / "out_not_tp")])
     assert code == 1
     assert "转换失败" in capsys.readouterr().err
+
+
+# ------- 超限自动修复流水线 -------
+
+
+def _build_repair_joint_ls(
+    points: list[tuple[tuple[float, ...], str, str]], newline: str = "\r\n"
+) -> str:
+    """按目标机型意图关节角反向保脉冲构建关节点程序，含 GP3 导轨原值。"""
+    src = get_model("210F")
+    dst = get_model("125L")
+    mn = [
+        f'   {i}:{cmd} P[{i}] 100% FINE    ;'
+        for i, (_, cmd, _) in enumerate(points, start=1)
+    ]
+    head = [
+        "/PROG  REPAIR01",
+        "/ATTR",
+        "OWNER\t\t= MNEDITOR;",
+        'COMMENT\t\t= "REPAIR";',
+        "FILE_NAME\t= REPAIR01;",
+        "/MN",
+        *mn,
+        "/POS",
+    ]
+    parts: list[str] = [newline.join(head) + newline]
+    for i, (target_joints, _, gp3_value) in enumerate(points, start=1):
+        source_joints = remap_joints_preserve_pulses(target_joints, dst, src)
+        body = format_gp1_joint(0, 1, source_joints, newline=newline)
+        parts.append(f'P[{i}]{{{newline}   GP1:{newline}{body}')
+        parts.append(
+            f"   GP3:{newline}\tUF : 0, UT : 1,\t{newline}"
+            f"\tJ1={gp3_value}  mm{newline}" + "};" + newline
+        )
+    parts.append("/END" + newline)
+    return "".join(parts)
+
+
+def _build_single_cartesian_prog(
+    joints_deg: tuple[float, ...], newline: str = "\r\n"
+) -> str:
+    """由 210F 关节角正解位姿构建无 GP3 的单点笛卡尔程序。"""
+    fk = forward_kinematics(joints_deg, get_model("210F"))
+    body = format_gp1_cartesian(
+        0, 1, fk.xyz_mm, fk.wpr_deg, fk.config.format(), newline=newline
+    )
+    return (
+        f"/PROG  L2POSE{newline}/ATTR{newline}FILE_NAME\t= L2POSE;{newline}/MN{newline}"
+        f"   1:J P[1] 100% FINE    ;{newline}/POS{newline}"
+        f"P[1]{{{newline}   GP1:{newline}{body}}};{newline}/END{newline}"
+    )
+
+
+def test_auto_repair_l1_turn_continuous_segment_with_linear_point(tmp_path, capsys):
+    points = [
+        ((-20.0, 20.0, -40.0, 10.0, -50.0, -386.0), "J", "      .011"),
+        ((-20.0, 20.0, -40.0, 10.0, -50.0, -350.0), "L", "      .011"),
+    ]
+    text = _build_repair_joint_ls(points)
+    src = _write_sample(tmp_path / "src" / "REPAIR01.LS", text)
+    out = tmp_path / "out_turn"
+    code = main(["convert", str(src), "-o", str(out)])
+    captured = capsys.readouterr().out
+    assert code == 0
+    assert "超限自动调整: 开启" in captured
+    assert "自动调整点数: L1 无损 2, L2 微调 0" in captured
+    assert "[L1 自动调整-腕轴解绕]" in captured
+    assert "超出软限位" not in captured
+
+    data = json.loads((out / "conversion_report.json").read_text(encoding="utf-8"))
+    assert data["auto_repair_limits"] is True
+    assert data["repaired_l1_count"] == 2
+    assert data["repaired_l2_count"] == 0
+    file_data = data["files"][0]
+    assert file_data["auto_repair_limits"] is True
+    assert file_data["repaired_l1_count"] == 2
+    assert file_data["repaired_l2_count"] == 0
+    first, second = file_data["points"]
+    assert first["repair_level"] == "L1_TURN"
+    assert second["repair_level"] == "L1_TURN"
+    assert first["joints_deg"][5] == pytest.approx(-26.0, abs=0.05)
+    assert second["joints_deg"][5] == pytest.approx(10.0, abs=0.05)
+    assert "+360°" in first["repair_detail"]
+    assert "无损" in first["repair_detail"]
+    assert "随连续段同步解绕" not in first["repair_detail"]
+    assert "随连续段同步解绕" in second["repair_detail"]
+    assert first["repair_pos_shift_mm"] == pytest.approx(0.0, abs=1e-3)
+    assert first["repair_rot_shift_deg"] == pytest.approx(0.0, abs=1e-3)
+    assert first["rail_delta_mm"] == 0.0
+    assert second["rail_delta_mm"] == 0.0
+    assert any("[L1 自动调整-腕轴解绕]" in w for w in first["warnings"])
+    assert any("[L1 自动调整-腕轴解绕]" in w for w in second["warnings"])
+    assert all("超出软限位" not in w for w in file_data["warnings"])
+
+    rows = list(csv.reader((out / "conversion_report.csv").read_text(encoding="utf-8-sig").splitlines()))
+    assert rows[0] == EXPECTED_CSV_HEADERS
+    assert rows[1][16] == "2"
+    assert rows[1][17] == "0"
+    assert rows[1][11] == "2"
+
+    for name in ("joint", "125l"):
+        out_text, _ = read_ls_file(out / name / "REPAIR01.LS")
+        parsed = parse_ls(out_text)
+        assert _gp1_of(parsed, 1).joints_deg[5] == pytest.approx(-26.0, abs=0.03)
+        assert _gp1_of(parsed, 2).joints_deg[5] == pytest.approx(10.0, abs=0.03)
+        assert check_joint_limits(_gp1_of(parsed, 1).joints_deg, get_model("125L")) == ()
+        assert _gp3_blocks(out_text) == _gp3_blocks(text)
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\n"])
+def test_auto_repair_l1_rail_rewrites_gp3_exactly(tmp_path, newline):
+    text = _build_repair_joint_ls(
+        [((-20.0, 76.5, -60.0, 10.0, -50.0, 20.0), "J", "   725.515")],
+        newline=newline,
+    )
+    src = _write_sample(tmp_path / "src" / "REPAIR02.LS", text)
+    out = tmp_path / "out_rail"
+    report = convert_path(src, out, ConvertOptions())
+    result = report.files[0].result
+    assert report.auto_repair_limits is True
+    assert report.total_repaired_l1 == 1
+    assert report.total_repaired_l2 == 0
+    assert result.repaired_l1_count == 1
+    assert result.repaired_l2_count == 0
+
+    point = result.points[0]
+    assert point.status == "converted"
+    assert point.repair_level == "L1_RAIL"
+    assert point.rail_mm is not None
+    assert point.rail_delta_mm == pytest.approx(30.777, abs=0.05)
+    assert point.rail_mm == pytest.approx(725.515 + point.rail_delta_mm)
+    assert point.repair_pos_shift_mm == 0.0
+    assert point.repair_rot_shift_deg == 0.0
+    assert point.joints_deg is not None
+    assert check_joint_limits(point.joints_deg, get_model("125L")) == ()
+    assert any("[L1 自动调整-导轨补偿]" in w for w in point.warnings)
+    assert all("超出软限位" not in w for w in point.warnings)
+
+    orig = parse_ls(text)
+    orig_gp1 = _gp1_of(orig, 1)
+    orig_gp3 = orig.points[0].gp3
+    assert orig_gp3 is not None and orig_gp3.value_mm == pytest.approx(725.515)
+    orig_width = orig_gp3.value_span[1] - orig_gp3.value_span[0]
+
+    for out_text in (result.joint_ls_text, result.target_ls_text):
+        if newline == "\r\n":
+            assert out_text.count("\n") == out_text.count("\r\n")
+            assert out_text.count("\r") == out_text.count("\r\n")
+        else:
+            assert "\r" not in out_text
+        parsed_out = parse_ls(out_text)
+        gp1_out = _gp1_of(parsed_out, 1)
+        gp3_out = parsed_out.points[0].gp3
+        assert gp3_out is not None
+        # /POS 头、GP1 到 GP3 数值之间、GP3 数值之后逐字节保留
+        assert out_text[:gp1_out.span[0]] == text[:orig_gp1.span[0]]
+        assert (
+            out_text[gp1_out.span[1]: gp3_out.value_span[0]]
+            == text[orig_gp1.span[1]: orig_gp3.value_span[0]]
+        )
+        assert out_text[gp3_out.value_span[1]:] == text[orig_gp3.value_span[1]:]
+        assert gp3_out.value_span[1] - gp3_out.value_span[0] == orig_width
+        assert gp3_out.value_mm == pytest.approx(725.515 + point.rail_delta_mm)
+        assert gp1_out.joints_deg is not None
+        assert gp1_out.joints_deg[1] == pytest.approx(75.496, abs=0.05)
+        assert check_joint_limits(gp1_out.joints_deg, get_model("125L")) == ()
+
+
+def test_auto_repair_l2_pose_fallback_without_rail(tmp_path):
+    src_model = get_model("210F")
+    dst_model = get_model("125L")
+    target_joints = (40.0, 77.0, -40.0, 10.0, -50.0, 20.0)
+    source_joints = remap_joints_preserve_pulses(target_joints, dst_model, src_model)
+    text = _build_single_cartesian_prog(source_joints)
+    src = _write_sample(tmp_path / "src" / "L2POSE.LS", text)
+    out = tmp_path / "out_l2"
+    report = convert_path(src, out, ConvertOptions())
+    result = report.files[0].result
+    assert report.auto_repair_limits is True
+    assert report.total_repaired_l1 == 0
+    assert report.total_repaired_l2 == 1
+    assert result.repaired_l2_count == 1
+
+    point = result.points[0]
+    assert point.status == "converted"
+    assert point.repair_level == "L2_POSE"
+    assert point.rail_mm is None
+    assert point.rail_delta_mm == 0.0
+    assert point.repair_pos_shift_mm == pytest.approx(16.318, abs=0.1)
+    assert point.repair_rot_shift_deg == 0.0
+    assert point.joints_deg is not None
+    assert point.joints_deg[1] == pytest.approx(75.8, abs=0.05)
+    assert check_joint_limits(point.joints_deg, dst_model) == ()
+    assert len(point.warnings) == 1
+    assert "[L2 自动调整-保姿态微调]" in point.warnings[0]
+    assert any("法兰偏移" in w for w in point.warnings)
+
+    # 目标笛卡尔点已按微调后位姿改写，姿态保持不变
+    fk_before = forward_kinematics(
+        remap_joints_preserve_pulses(source_joints, src_model, dst_model), dst_model
+    )
+    target_out = parse_ls(result.target_ls_text)
+    gp1_cart = _gp1_of(target_out, 1)
+    assert gp1_cart.kind == "cartesian"
+    assert gp1_cart.xyz_mm is not None and gp1_cart.wpr_deg is not None
+    assert math.dist(gp1_cart.xyz_mm, fk_before.xyz_mm) == pytest.approx(
+        point.repair_pos_shift_mm, abs=0.05
+    )
+    assert rotation_angle_deg(wpr_to_rot(*gp1_cart.wpr_deg), fk_before.rotation) < 1e-3
+
+    joint_out = parse_ls(result.joint_ls_text)
+    gp1_joint = _gp1_of(joint_out, 1)
+    assert gp1_joint.kind == "joint"
+    assert gp1_joint.joints_deg == pytest.approx(point.joints_deg, abs=0.002)
+    assert _gp3_blocks(result.target_ls_text) == _gp3_blocks(text)
+
+
+def test_l_segment_singularity_auto_wjnt_and_disable(tmp_path, capsys):
+    points = [
+        ((-20.0, 30.0, -40.0, 0.0, -2.0, 0.0), "J", "      .011"),
+        ((-20.0, 30.0, -40.0, 60.0, -3.0, -30.0), "L", "      .011"),
+    ]
+    text = _build_repair_joint_ls(points)
+    src = _write_sample(tmp_path / "src" / "NEARSING.LS", text)
+    out = tmp_path / "out_wjnt"
+    report = convert_path(src, out, ConvertOptions())
+    result = report.files[0].result
+    assert result.wjnt_patched_count == 1
+    assert report.total_wjnt_patched == 1
+    point2 = next(item for item in result.points if item.index == 2)
+    assert point2.wjnt_patched is True
+    assert point2.min_linear_j5_deg is not None
+    assert point2.min_linear_j5_deg < 4.0
+    assert point2.risk_level == "LOW"
+    assert any(
+        "[L段奇异点-已自动补WJNT]" in msg and "SRVO-114" in msg
+        for msg in point2.warnings
+    )
+    assert any("中段最小|J5|=" in msg and "(<4°)" in msg for msg in point2.warnings)
+    for out_text in (result.joint_ls_text, result.target_ls_text):
+        parsed = parse_ls(out_text)
+        line1 = next(line for line in parsed.motion_lines if line.line_no == 1)
+        line2 = next(line for line in parsed.motion_lines if line.line_no == 2)
+        assert line1.has_wjnt is False
+        assert line2.has_wjnt is True
+        assert "   2:L P[2] 100% FINE WJNT    ;" in out_text
+        assert out_text.count("WJNT") == 1
+
+    data = json.loads((out / "conversion_report.json").read_text(encoding="utf-8"))
+    assert data["wjnt_patched_count"] == 1
+    assert data["files"][0]["wjnt_patched_count"] == 1
+    for key in ("risk_high_count", "risk_medium_count", "risk_low_count"):
+        assert key in data and key in data["files"][0]
+    point2_data = next(
+        item for item in data["files"][0]["points"] if item["index"] == 2
+    )
+    assert point2_data["wjnt_patched"] is True
+    assert point2_data["min_linear_j5_deg"] < 4.0
+    assert point2_data["risk_level"] == "LOW"
+    assert "scanner_shift_est_mm" in point2_data
+    assert "shift_direction" in point2_data
+    assert "wrist_shift_mm" in point2_data
+
+    rows = list(
+        csv.reader((out / "conversion_report.csv").read_text(encoding="utf-8-sig").splitlines())
+    )
+    assert rows[0] == EXPECTED_CSV_HEADERS
+    assert rows[1][18] == "1"
+    assert rows[1][19] == "0"
+    assert rows[1][21] == "1"
+    assert rows[1][22] == ""
+
+    out_cli = tmp_path / "out_cli_wjnt"
+    assert main(["convert", str(src), "-o", str(out_cli)]) == 0
+    captured = capsys.readouterr().out
+    assert "WJNT 奇异点修复: 1 行" in captured
+    assert "风险分级点数: 高风险 0, 中风险 0, 低风险 1" in captured
+
+    out_disabled = tmp_path / "out_no_repair"
+    report2 = convert_path(
+        src, out_disabled, ConvertOptions(auto_repair_limits=False), write_report=False
+    )
+    result2 = report2.files[0].result
+    assert result2.wjnt_patched_count == 0
+    assert result2.risk_high_count == 1
+    assert result2.high_risk_points == (2,)
+    point2b = next(item for item in result2.points if item.index == 2)
+    assert point2b.wjnt_patched is False
+    assert point2b.risk_level == "HIGH"
+    assert point2b.min_linear_j5_deg is not None and point2b.min_linear_j5_deg < 4.0
+    assert any(
+        "[L段奇异点预警]" in msg and "SRVO-114" in msg for msg in point2b.warnings
+    )
+    assert "WJNT" not in result2.joint_ls_text
+    assert "WJNT" not in result2.target_ls_text
+
+    out_cli_high = tmp_path / "out_cli_high"
+    assert main([
+        "convert", str(src), "-o", str(out_cli_high), "--no-auto-repair-limits"
+    ]) == 0
+    captured = capsys.readouterr().out
+    assert "WJNT 奇异点修复: 0 行" in captured
+    assert "高风险点号清单:" in captured
+    assert "P[2]" in captured
+
+
+def test_risk_levels_l1_rail_l1_turn_l2_pose_l2_clamp():
+    rail_text = _build_repair_joint_ls(
+        [((-20.0, 76.5, -60.0, 10.0, -50.0, 20.0), "J", "   725.515")]
+    )
+    rail_result = convert_ls_text(rail_text, ConvertOptions())
+    rail_point = rail_result.points[0]
+    assert rail_point.repair_level == "L1_RAIL"
+    assert rail_point.risk_level == "LOW"
+    assert rail_point.wrist_shift_mm == pytest.approx(0.0, abs=1e-6)
+    assert rail_point.scanner_shift_est_mm == pytest.approx(0.0, abs=1e-6)
+    assert rail_point.shift_direction == "腕部与扫描球 0 偏移"
+    assert any("扫描球估算偏移 0.0 mm（低风险）" in w for w in rail_point.warnings)
+    assert rail_result.risk_low_count == 1
+
+    turn_points = [
+        ((-20.0, 20.0, -40.0, 10.0, -50.0, -386.0), "J", "      .011"),
+        ((-20.0, 20.0, -40.0, 10.0, -50.0, -370.0), "L", "      .011"),
+        ((-20.0, 20.0, -40.0, 10.0, -50.0, -350.0), "L", "      .011"),
+        ((-20.0, 20.0, -40.0, 10.0, -50.0, 386.0), "J", "      .011"),
+        ((-20.0, 20.0, -40.0, 10.0, -50.0, 370.0), "L", "      .011"),
+    ]
+    turn_result = convert_ls_text(_build_repair_joint_ls(turn_points), ConvertOptions())
+    assert all(item.repair_level == "L1_TURN" for item in turn_result.points)
+    assert {item.index: item.risk_level for item in turn_result.points} == {
+        1: "LOW", 2: "LOW", 3: "MEDIUM", 4: "MEDIUM", 5: "LOW"
+    }
+    assert turn_result.risk_medium_count == 2
+    assert turn_result.risk_low_count == 3
+    assert all(
+        item.shift_direction == "腕部与扫描球 0 偏移" for item in turn_result.points
+    )
+
+    dst_model = get_model("125L")
+    src_model = get_model("210F")
+    pose_cases = [
+        ((0.0, 76.5, -40.0, 0.0, -30.0, 0.0), "LOW", "低风险"),
+        ((0.0, 77.0, -40.0, 0.0, -30.0, 0.0), "MEDIUM", "中风险"),
+        ((0.0, 78.0, -40.0, 0.0, -30.0, 0.0), "HIGH", "高风险"),
+    ]
+    for target_joints, expected_level, label_cn in pose_cases:
+        source_joints = remap_joints_preserve_pulses(target_joints, dst_model, src_model)
+        pose_result = convert_ls_text(
+            _build_single_cartesian_prog(source_joints), ConvertOptions()
+        )
+        pose_point = pose_result.points[0]
+        assert pose_point.repair_level == "L2_POSE"
+        assert pose_point.risk_level == expected_level
+        if expected_level == "LOW":
+            assert pose_point.scanner_shift_est_mm <= 10.0
+        elif expected_level == "MEDIUM":
+            assert 10.0 < pose_point.scanner_shift_est_mm <= 25.0
+        else:
+            assert pose_point.scanner_shift_est_mm > 25.0
+        assert any(
+            "扫描球估算偏移" in w and f"（{label_cn}）" in w for w in pose_point.warnings
+        )
+
+    clamp_target = (10.0, 20.0, -40.0, 10.0, 150.0, 20.0)
+    clamp_source = remap_joints_preserve_pulses(clamp_target, dst_model, src_model)
+    clamp_result = convert_ls_text(
+        _build_single_cartesian_prog(clamp_source), ConvertOptions()
+    )
+    clamp_point = clamp_result.points[0]
+    assert clamp_point.repair_level == "L2_CLAMP"
+    assert clamp_point.risk_level == "HIGH"
+    assert clamp_point.wrist_shift_mm < 1e-6
+    assert clamp_point.scanner_shift_est_mm > 100.0
+    assert any(
+        "扫描球估算偏移" in w and "（高风险）" in w for w in clamp_point.warnings
+    )
+    assert clamp_result.risk_high_count == 1
+    assert clamp_result.high_risk_points == (1,)
+
+    soft_result = convert_ls_text(
+        _build_single_cartesian_prog((0.0, 70.0, 0.0, 0.0, -30.0, 0.0)),
+        ConvertOptions(auto_repair_limits=False),
+    )
+    assert soft_result.points[0].risk_level == "HIGH"
 
 
 # ------- 现场真实 .LS 回归（可选：由环境变量指定目录） -------

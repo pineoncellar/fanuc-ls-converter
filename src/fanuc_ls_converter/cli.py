@@ -67,6 +67,19 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     convert.add_argument("--sync-filename", action="store_true", help="同步 FILE_NAME 为程序名")
+    convert.add_argument(
+        "--auto-repair-limits",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="默认开启目标机型 L1/L2 超限自动修复，关闭用 --no-auto-repair-limits",
+    )
+    convert.add_argument(
+        "--rail-sign",
+        type=float,
+        choices=(1.0, -1.0),
+        default=1.0,
+        help="外部导轨轴方向符号: 1.0 或 -1.0",
+    )
     convert.add_argument("-r", "--recursive", action="store_true", help="目录模式递归子目录")
     convert.add_argument("--no-report", action="store_true", help="不写出 JSON/CSV 报告")
 
@@ -80,6 +93,21 @@ def _print_convert_summary(report: BatchConversionReport, only: str) -> None:
     print(f"输入路径: {report.input_path}")
     print(f"输出目录: {report.output_dir}")
     print(f"保脉冲换算: {'开启' if report.preserve_pulses else '关闭'}")
+    print(f"超限自动调整: {'开启' if report.auto_repair_limits else '关闭'}")
+    print(
+        f"自动调整点数: L1 无损 {report.total_repaired_l1}, L2 微调 {report.total_repaired_l2}"
+    )
+    print(f"WJNT 奇异点修复: {report.total_wjnt_patched} 行")
+    print(
+        f"风险分级点数: 高风险 {report.total_risk_high}, "
+        f"中风险 {report.total_risk_medium}, 低风险 {report.total_risk_low}"
+    )
+    if report.total_risk_high > 0:  # 状态：列出各文件高风险点号清单
+        print("高风险点号清单:")
+        for rec in report.files:
+            if rec.result.high_risk_points:
+                pts = ", ".join(f"P[{i}]" for i in rec.result.high_risk_points)
+                print(f"  [{rec.relative_path}] {pts}")
     print(f"处理文件数: {report.total_files}")
     print(f"跳过日志数: {len(report.skipped_files)}")
     print(f"转换点数: {report.total_points}")
@@ -135,6 +163,8 @@ def _run_convert(args: argparse.Namespace) -> int:
         convert_existing_joint_in_target=args.convert_existing_joint,
         preserve_pulses=args.preserve_pulses,
         sync_filename=args.sync_filename,
+        auto_repair_limits=args.auto_repair_limits,
+        rail_axis_sign=args.rail_sign,
     )
     try:
         report = convert_path(

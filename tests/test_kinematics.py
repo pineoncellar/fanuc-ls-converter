@@ -8,18 +8,27 @@ import numpy as np
 import pytest
 
 from fanuc_ls_converter.kinematics import (
+    DEFAULT_SCANNER_OFFSET_MM,
     ConfigParseError,
     FanucConfig,
     KinematicsError,
+    LimitRepairResult,
+    LinearSegmentSingularity,
     UnreachablePoseError,
+    analyze_linear_segment_singularity,
+    check_joint_limits,
     convert_cartesian_pose,
+    estimate_scanner_shift_mm,
     forward_kinematics,
     get_model,
     inverse_kinematics,
+    j3_interlock_range,
     pulse_transform_matrix,
     remap_joints_preserve_pulses,
+    repair_pose_limits,
     rotation_angle_deg,
     rot_to_wpr,
+    unwind_wrist_axis_sequence,
     wpr_to_rot,
 )
 from fanuc_ls_converter.validation_data import verify_benchmark
@@ -304,3 +313,164 @@ def test_convert_cartesian_pose_preserve_pulses():
     assert conv.roundtrip_joint_err_deg < 1e-6
     assert conv.joints_deg[1] == pytest.approx(76.90, abs=0.01)
     assert any("125L" in w and "J2" in w for w in conv.limit_warnings)
+
+
+# ------- 限位检查与超限自动修复 -------
+
+
+def test_j3_interlock_range_125l_only():
+    model = get_model("125L")
+    assert j3_interlock_range(30.0, get_model("210F")) is None
+    assert j3_interlock_range(0.0, model) == pytest.approx((-79.0, 180.0))
+    lo_mid, hi_mid = j3_interlock_range(30.0, model)
+    assert lo_mid == pytest.approx(-103.412, abs=1e-2)
+    assert hi_mid == pytest.approx(150.0)
+    assert j3_interlock_range(76.0, model) == pytest.approx((-120.72, 104.0))
+    assert j3_interlock_range(80.0, model) == pytest.approx((-120.72, 100.0))
+
+
+def test_check_joint_limits_soft_and_interlock():
+    model = get_model("125L")
+    assert check_joint_limits((0.0, 30.0, -40.0, 0.0, -30.0, 0.0), model) == ()
+
+    bad = (0.0, 30.0, -180.0, 0.0, 130.0, 0.0)
+    warnings = check_joint_limits(bad, model)
+    assert len(warnings) == 3
+    assert any("J3=-180.000" in w for w in warnings)
+    assert any("J5=130.000" in w for w in warnings)
+    assert any("互锁超限" in w for w in warnings)
+    assert len(check_joint_limits(bad, model, include_interlock=False)) == 2
+
+    margin = check_joint_limits((0.0, 75.9, -40.0, 0.0, -30.0, 0.0), model, margin_deg=1.0)
+    assert any("J2=75.900" in w for w in margin)
+
+
+def test_unwind_wrist_axis_sequence_folds_and_keeps_linear_turn():
+    assert unwind_wrist_axis_sequence([], []) == ()
+    assert unwind_wrist_axis_sequence([10.0, -20.0, 30.0], [False, False, False]) == (0, 0, 0)
+    # 单点超限折回最近整圈
+    assert unwind_wrist_axis_sequence([-378.768, -18.768], [False, False]) == (1, 0)
+    # L/C 连续段整体解绕，段内不切圈
+    assert unwind_wrist_axis_sequence([10.0, 355.0, 715.0], [True, True, True]) == (-1, -1, -1)
+    # 非连续段允许逐点切圈
+    assert unwind_wrist_axis_sequence([10.0, 355.0, 715.0], [False, False, False]) == (0, -1, -2)
+
+
+def test_repair_pose_limits_l1_rail_far_reach():
+    model = get_model("125L")
+    joints = (-20.0, 76.5, -60.0, 10.0, -50.0, 20.0)
+    assert check_joint_limits(joints, model)
+    result = repair_pose_limits(joints, model, rail_mm=725.515)
+    assert isinstance(result, LimitRepairResult)
+    assert result.level == "L1_RAIL"
+    assert result.pos_shift_mm == 0.0
+    assert result.rot_shift_deg == 0.0
+    assert result.rail_delta_mm == pytest.approx(30.777, abs=0.05)
+    assert result.rail_mm == pytest.approx(725.515 + result.rail_delta_mm)
+    assert check_joint_limits(result.joints_deg, model) == ()
+    # 导轨补偿后世界位姿零误差：基坐标 X 等量平移，Y/Z 与姿态不变
+    fk0 = forward_kinematics(joints, model)
+    fk1 = forward_kinematics(result.joints_deg, model)
+    assert fk1.xyz_mm[0] == pytest.approx(fk0.xyz_mm[0] - result.rail_delta_mm, abs=1e-6)
+    assert fk1.xyz_mm[1] == pytest.approx(fk0.xyz_mm[1], abs=1e-6)
+    assert fk1.xyz_mm[2] == pytest.approx(fk0.xyz_mm[2], abs=1e-6)
+    assert rotation_angle_deg(fk0.rotation, fk1.rotation) < 1e-6
+    assert "导轨 725.515 -> " in result.detail
+    assert "无损" in result.detail
+
+
+def test_repair_pose_limits_l2_pose_without_rail_keeps_attitude():
+    model = get_model("125L")
+    joints = (80.0, 77.0, -40.0, 10.0, -50.0, 20.0)
+    result = repair_pose_limits(joints, model)
+    assert result.level == "L2_POSE"
+    assert result.rail_mm is None
+    assert result.rail_delta_mm == 0.0
+    assert result.pos_shift_mm == pytest.approx(16.318, abs=0.1)
+    assert result.pos_shift_mm < 20.0
+    assert result.rot_shift_deg == 0.0
+    assert result.joints_deg[1] == pytest.approx(75.8, abs=0.05)
+    assert check_joint_limits(result.joints_deg, model) == ()
+    assert "法兰偏移" in result.detail
+    assert "姿态误差 0.000°" in result.detail
+
+
+def test_repair_pose_limits_l2_clamp_extreme_j5():
+    model = get_model("125L")
+    joints = (10.0, 20.0, -40.0, 10.0, 150.0, 20.0)
+    result = repair_pose_limits(joints, model, rail_mm=725.515)
+    assert result.level == "L2_CLAMP"
+    assert result.rail_delta_mm == 0.0
+    assert result.joints_deg[4] == pytest.approx(124.8, abs=1e-6)
+    assert result.pos_shift_mm > 0.0
+    assert result.rot_shift_deg > 0.0
+    assert check_joint_limits(result.joints_deg, model) == ()
+
+
+def test_estimate_scanner_shift_l1_rail_zero_and_l2_clamp_lever():
+    model = get_model("125L")
+    assert DEFAULT_SCANNER_OFFSET_MM == (-433.43, 0.08, 561.80)
+
+    rail_joints = (-20.0, 76.5, -60.0, 10.0, -50.0, 20.0)
+    rail_result = repair_pose_limits(rail_joints, model, rail_mm=725.515)
+    assert rail_result.level == "L1_RAIL"
+    rail_shift = estimate_scanner_shift_mm(
+        rail_joints,
+        rail_result.joints_deg,
+        model,
+        rail_delta_mm=rail_result.rail_delta_mm,
+    )
+    for value in rail_shift:
+        assert abs(value) < 1e-6
+
+    clamp_joints = (10.0, 20.0, -40.0, 10.0, 150.0, 20.0)
+    clamp_result = repair_pose_limits(clamp_joints, model, rail_mm=725.515)
+    assert clamp_result.level == "L2_CLAMP"
+    wrist_shift, scanner_shift, radial_out, dz_mm = estimate_scanner_shift_mm(
+        clamp_joints, clamp_result.joints_deg, model
+    )
+    assert wrist_shift < 1e-6
+    # 710 mm 杠杆把腕部纯转动放大成大幅扫描球侧摆
+    assert scanner_shift > 100.0
+    assert scanner_shift > wrist_shift * 100.0 + 100.0
+    assert abs(radial_out) > 1.0 and abs(dz_mm) > 1.0
+    assert scanner_shift > clamp_result.pos_shift_mm * 2.0
+
+
+def test_analyze_linear_segment_singularity_near_j5_zero():
+    model = get_model("125L")
+    joints_a = (-20.0, 30.0, -40.0, 0.0, -2.0, 0.0)
+    joints_b = (-20.0, 30.0, -40.0, 60.0, -3.0, -30.0)
+    result = analyze_linear_segment_singularity(joints_a, joints_b, model)
+    assert isinstance(result, LinearSegmentSingularity)
+    assert result.min_abs_j5_deg < 4.0
+    assert 0.0 <= result.min_t <= 1.0
+    assert result.wjnt_scanner_dev_mm > 0.0
+    assert result.wjnt_max_rot_dev_deg > 0.0
+    assert result.wjnt_flange_dev_mm < 0.05
+
+    safe = analyze_linear_segment_singularity(
+        (0.0, 30.0, -40.0, 0.0, -30.0, 0.0),
+        (0.0, 30.0, -40.0, 10.0, -30.0, 10.0),
+        model,
+    )
+    assert safe.min_abs_j5_deg >= 5.0
+    assert safe.wjnt_flange_dev_mm == 0.0
+    assert safe.wjnt_scanner_dev_mm == 0.0
+    assert safe.wjnt_max_rot_dev_deg == 0.0
+
+
+def test_repair_pose_limits_negative_j4_keeps_turn():
+    model = get_model("125L")
+    rail_joints = (20.0, 77.0, -40.0, -185.0, -50.0, 20.0)
+    rail_result = repair_pose_limits(rail_joints, model, rail_mm=725.515)
+    assert rail_result.level == "L1_RAIL"
+    assert rail_result.joints_deg[3] == pytest.approx(-185.154, abs=0.5)
+    assert rail_result.joints_deg[3] < 0.0
+    assert check_joint_limits(rail_result.joints_deg, model) == ()
+
+    pose_joints = (10.0, 78.0, -30.0, -185.0, -30.0, 0.0)
+    pose_result = repair_pose_limits(pose_joints, model, rail_mm=725.515)
+    assert pose_result.level == "L2_POSE"
+    assert pose_result.joints_deg[3] == pytest.approx(-184.84, abs=0.5)
+    assert pose_result.joints_deg[3] < 0.0

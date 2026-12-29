@@ -402,6 +402,157 @@ def _limit_warnings(joints: Sequence[float], model: RobotModel) -> tuple[str, ..
     return tuple(out)
 
 
+# ------- 目标限位与互锁 -------
+
+# 应用安全裕度时收缩的轴索引：J1/J2/J3/J5
+_MARGIN_SHRINK_AXES = (0, 1, 2, 4)
+
+
+def j3_interlock_range(j2_deg: float, model: RobotModel) -> tuple[float, float] | None:
+    """125L 按 J2 角度给出 J3 互锁允许区间，其它机型返回 None。"""
+    if model.name != "125L":  # 状态：仅 125L 存在 J2/J3 互锁
+        return None
+    j2 = float(j2_deg)
+    hi = 180.0 - max(0.0, j2)
+    if j2 <= 17.36:  # 状态：低角度段为斜率 -1 的直线
+        lo = -79.0 - j2
+    elif j2 >= 76.0:  # 状态：超过最高节点取末端下限
+        lo = -120.72
+    else:  # 状态：节点间分段线性插值
+        nodes = (
+            (17.36, -96.31),
+            (23.66, -99.98),
+            (34.78, -106.00),
+            (49.85, -112.99),
+            (72.14, -119.98),
+            (76.00, -120.72),
+        )
+        lo = nodes[-1][1]
+        for (x0, y0), (x1, y1) in zip(nodes, nodes[1:]):
+            if j2 <= x1:
+                lo = y0 + (y1 - y0) * (j2 - x0) / (x1 - x0)
+                break
+    return (float(lo), float(hi))
+
+
+def check_joint_limits(
+    joints_deg: Sequence[float],
+    model: RobotModel,
+    *,
+    margin_deg: float = 0.0,
+    include_interlock: bool = True,
+) -> tuple[str, ...]:
+    """检查单轴软限位与 J2/J3 互锁，返回可读中文告警元组。"""
+    margin = max(0.0, float(margin_deg))
+    out: list[str] = []
+    for idx, (lo, hi) in enumerate(model.limits_deg):
+        if margin > 0.0 and idx in _MARGIN_SHRINK_AXES:  # 状态：关键轴留安全裕度
+            eff_lo, eff_hi = lo + margin, hi - margin
+        else:  # 状态：J4/J6 保持原限位检查
+            eff_lo, eff_hi = lo, hi
+        val = float(joints_deg[idx])
+        if val < eff_lo - 1e-6 or val > eff_hi + 1e-6:
+            over = val - eff_hi if val > eff_hi else eff_lo - val
+            out.append(
+                f"{model.name} J{idx + 1}={val:.3f} 超出软限位 [{eff_lo:.2f}, {eff_hi:.2f}] (超限 {over:.3f}°)"
+            )
+    if include_interlock:  # 状态：125L 追加 J2/J3 互锁检查
+        rng = j3_interlock_range(float(joints_deg[1]), model)
+        if rng is not None:
+            eff_lo = rng[0] + margin
+            eff_hi = rng[1] - margin
+            j3 = float(joints_deg[2])
+            if j3 < eff_lo - 1e-6 or j3 > eff_hi + 1e-6:
+                out.append(
+                    f"{model.name} J2/J3 互锁超限: J2={float(joints_deg[1]):.3f}, "
+                    f"J3={j3:.3f} 超出 [{eff_lo:.2f}, {eff_hi:.2f}]"
+                )
+    return tuple(out)
+
+
+def _fallback_wrist_shift(value: float, lo_deg: float, hi_deg: float) -> int:
+    """极值点回退到最接近允许区间的整圈数。"""
+    center = int(round(-value / 360.0))
+    best_s = center
+    best_dist = math.inf
+    for shift in range(center - 2, center + 3):  # 状态：在就近折叠附近找最小越界距离
+        moved = value + 360.0 * shift
+        if lo_deg - 1e-6 <= moved <= hi_deg + 1e-6:
+            dist = 0.0
+        else:
+            dist = min(abs(moved - lo_deg), abs(moved - hi_deg))
+        if dist < best_dist or (dist == best_dist and abs(shift) < abs(best_s)):
+            best_dist = dist
+            best_s = shift
+    return int(best_s)
+
+
+def unwind_wrist_axis_sequence(
+    values_deg: Sequence[float],
+    is_linear_move: Sequence[bool],
+    *,
+    lo_deg: float = -360.0,
+    hi_deg: float = 360.0,
+) -> tuple[int, ...]:
+    """用 Viterbi 动态规划为腕轴序列选择整圈偏移，保持限位内且轨迹平滑。"""
+    vals = [float(v) for v in values_deg]
+    count = len(vals)
+    if count == 0:  # 状态：空序列直接返回
+        return ()
+    linear = [
+        bool(is_linear_move[i]) if i < len(is_linear_move) else False
+        for i in range(count)
+    ]
+    eps = 1e-6
+    if all(lo_deg - eps <= v <= hi_deg + eps for v in vals):  # 状态：全部已在限位内无需解绕
+        return tuple(0 for _ in vals)
+
+    base_shifts = (-2, -1, 0, 1, 2)
+    candidates: list[list[int]] = []
+    for val in vals:
+        valid = [s for s in base_shifts if lo_deg - eps <= val + 360.0 * s <= hi_deg + eps]
+        if not valid:  # 状态：极端值回退到就近整圈折叠
+            valid = [_fallback_wrist_shift(val, lo_deg, hi_deg)]
+        candidates.append(valid)
+
+    dp: list[list[float]] = [[math.inf] * len(item) for item in candidates]
+    prev: list[list[int]] = [[-1] * len(item) for item in candidates]
+    for k, shift in enumerate(candidates[0]):
+        dp[0][k] = 2.0 * abs(shift)
+    for i in range(1, count):
+        d_orig = vals[i] - vals[i - 1]
+        for k, shift in enumerate(candidates[i]):
+            single_cost = 2.0 * abs(shift)
+            best_cost = math.inf
+            best_prev = -1
+            for pk, prev_shift in enumerate(candidates[i - 1]):
+                if dp[i - 1][pk] == math.inf:
+                    continue
+                if shift == prev_shift:
+                    trans = 0.0
+                elif linear[i]:  # 状态：L/C 段禁止切圈
+                    trans = 1e7
+                else:
+                    d_new = (vals[i] + 360.0 * shift) - (vals[i - 1] + 360.0 * prev_shift)
+                    trans = abs(d_new) - abs(d_orig) + 30.0 * abs(shift - prev_shift)
+                    if abs(d_new) > 180.0 and abs(d_new) > abs(d_orig) + 1.0:
+                        trans += 500.0
+                total = dp[i - 1][pk] + trans + single_cost
+                if total < best_cost:
+                    best_cost = total
+                    best_prev = pk
+            dp[i][k] = best_cost
+            prev[i][k] = best_prev
+
+    last_k = min(range(len(candidates[-1])), key=lambda k: dp[-1][k])
+    shifts = [0] * count
+    k = last_k
+    for i in range(count - 1, -1, -1):  # 状态：回溯最优整圈序列
+        shifts[i] = candidates[i][k]
+        k = prev[i][k]
+    return tuple(shifts)
+
+
 def inverse_kinematics(
     xyz_mm: Sequence[float],
     wpr_deg: Sequence[float],
@@ -504,6 +655,277 @@ def inverse_kinematics(
         rot_err_deg=float(rot_err),
         singular=singular,
         limit_warnings=_limit_warnings(joints, model),
+    )
+
+
+# ------- 扫描球偏置与风险估算 -------
+
+# 标定 710 mm 扫描球杠杆偏置：仅用于风险估算，不改任何输出点位坐标
+DEFAULT_SCANNER_OFFSET_MM: tuple[float, float, float] = (-433.43, 0.08, 561.80)
+
+
+def estimate_scanner_shift_mm(
+    joints_before: Sequence[float],
+    joints_after: Sequence[float],
+    model: RobotModel,
+    *,
+    rail_delta_mm: float = 0.0,
+    rail_axis_sign: float = 1.0,
+    uframe_xyzwpr: Sequence[float] | None = None,
+    utool_xyzwpr: Sequence[float] | None = None,
+    scanner_offset_mm: Sequence[float] = DEFAULT_SCANNER_OFFSET_MM,
+) -> tuple[float, float, float, float]:
+    """估算腕心与 710 mm 扫描球位移及径向/垂向变化。"""
+    fk0 = forward_kinematics(
+        joints_before,
+        model,
+        uframe_xyzwpr=uframe_xyzwpr,
+        utool_xyzwpr=utool_xyzwpr,
+    )
+    fk1 = forward_kinematics(
+        joints_after,
+        model,
+        uframe_xyzwpr=uframe_xyzwpr,
+        utool_xyzwpr=utool_xyzwpr,
+    )
+    wc0 = np.asarray(fk0.wrist_centre_mm, dtype=float)
+    wc1 = np.asarray(fk1.wrist_centre_mm, dtype=float)
+    fl0 = np.asarray(fk0.xyz_mm, dtype=float)
+    fl1 = np.asarray(fk1.xyz_mm, dtype=float)
+    if uframe_xyzwpr is None:  # 状态：无用户系时按导轨位移抵消世界系 X
+        comp = float(rail_axis_sign) * float(rail_delta_mm)
+        wc1 = wc1 + np.array([comp, 0.0, 0.0])
+        fl1 = fl1 + np.array([comp, 0.0, 0.0])
+    off = np.asarray(scanner_offset_mm, dtype=float)
+    wrist_shift = float(np.linalg.norm(wc1 - wc0))
+    scanner_shift = float(
+        np.linalg.norm((fl1 + fk1.rotation @ off) - (fl0 + fk0.rotation @ off))
+    )
+    radial_out = float(abs(fl1[1]) - abs(fl0[1]))
+    dz = float(fl1[2] - fl0[2])
+    return (wrist_shift, scanner_shift, radial_out, dz)
+
+
+@dataclass(frozen=True)
+class LinearSegmentSingularity:
+    """L 直线段中段腕部奇异点检测与 WJNT 偏差仿真结果。"""
+
+    min_abs_j5_deg: float
+    min_t: float
+    wjnt_flange_dev_mm: float
+    wjnt_scanner_dev_mm: float
+    wjnt_max_rot_dev_deg: float
+
+
+def _axis_angle_rad(rel: np.ndarray) -> tuple[np.ndarray | None, float]:
+    """旋转矩阵差转为轴角，近零角返回 None。"""
+    cos_val = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
+    skew = 0.5 * np.array(
+        [rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]],
+        dtype=float,
+    )
+    sin_val = float(np.linalg.norm(skew))
+    angle = math.atan2(sin_val, cos_val)
+    if sin_val < 1e-12:  # 状态：近零角或 180 度需特殊处理
+        if cos_val > 0.0:
+            return (None, 0.0)
+        sym = 0.5 * (rel + np.eye(3, dtype=float))
+        axis = sym[:, int(np.argmax(np.diag(sym)))]
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-9:  # 状态：退化时取 X 轴
+            axis = np.array([1.0, 0.0, 0.0])
+        else:
+            axis = axis / norm
+        return (axis, angle)
+    return (skew / sin_val, angle)
+
+
+def _rodrigues(axis: np.ndarray, angle: float) -> np.ndarray:
+    """由单位轴与角度生成旋转矩阵。"""
+    kx, ky, kz = (float(axis[0]), float(axis[1]), float(axis[2]))
+    k_mat = np.array(
+        [[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=float
+    )
+    return (
+        np.eye(3, dtype=float)
+        + math.sin(angle) * k_mat
+        + (1.0 - math.cos(angle)) * (k_mat @ k_mat)
+    )
+
+
+def _slerp_rotation(r0: np.ndarray, r1: np.ndarray, t: float) -> np.ndarray:
+    """旋转矩阵轴角 SLERP 插值。"""
+    axis, angle = _axis_angle_rad(r0.T @ r1)
+    if axis is None or abs(angle) < 1e-12:  # 状态：无相对旋转直接返回起点
+        return np.asarray(r0, dtype=float).copy()
+    return np.asarray(r0, dtype=float) @ _rodrigues(axis, angle * float(t))
+
+
+def _solve_wjnt_j123(
+    target_xyz: np.ndarray,
+    wrist_joints: Sequence[float],
+    init_j123: Sequence[float],
+    model: RobotModel,
+    cfg: FanucConfig,
+    *,
+    iterations: int = 6,
+) -> tuple[float, float, float, float, float, float] | None:
+    """WJNT 仿真：固定 J4/J5/J6，用不动点迭代求 J1/J2/J3 保持法兰 XYZ。"""
+    j4, j5, j6 = float(wrist_joints[0]), float(wrist_joints[1]), float(wrist_joints[2])
+    j1, j2, j3 = float(init_j123[0]), float(init_j123[1]), float(init_j123[2])
+    arm_len = math.hypot(model.d4_mm, model.a3_mm)
+    denom = 2.0 * model.a2_mm * arm_len
+    ftilt = math.atan2(model.a3_mm, model.d4_mm)
+    for _ in range(max(1, iterations)):  # 状态：每步迭代收敛 J1/J2/J3
+        rot = (
+            _rot_z(math.radians(j1))
+            @ _rot_y(math.radians(90.0 - j3))
+            @ _rot_z(math.radians(180.0 - j4))
+            @ _rot_y(math.radians(j5))
+            @ _rot_z(math.radians(-j6))
+        )
+        wc = target_xyz - model.d6_mm * rot[:, 2]
+        wx, wy, wz = float(wc[0]), float(wc[1]), float(wc[2])
+        r_xy = math.hypot(wx, wy)
+        if cfg.arm == "T":  # 状态：T 分支取正半径
+            rho = r_xy
+            j1_rad = math.atan2(wy, wx)
+        else:
+            rho = -r_xy
+            j1_rad = math.atan2(-wy, -wx)
+        x_plan = rho - model.a1_mm
+        z_plan = wz
+        dist_sq = x_plan * x_plan + z_plan * z_plan
+        cos_psi = (dist_sq - model.a2_mm**2 - arm_len**2) / denom
+        if abs(cos_psi) > 1.0 + 1e-6:  # 状态：超臂展不可达
+            return None
+        cos_psi = max(-1.0, min(1.0, cos_psi))
+        psi_abs = math.degrees(math.acos(cos_psi))
+        psi = psi_abs if cfg.elbow == "U" else -psi_abs
+        psi_rad = math.radians(psi)
+        alpha = model.a2_mm + arm_len * math.cos(psi_rad)
+        beta = arm_len * math.sin(psi_rad)
+        if dist_sq < 1e-12:  # 状态：腕心落在 J2 轴线上退化处理
+            a2_rad = 0.0 if alpha >= 0.0 else math.pi
+        else:
+            a2_rad = math.atan2(
+                alpha * x_plan - z_plan * beta, z_plan * alpha + x_plan * beta
+            )
+        j1_new = wrap_canonical(math.degrees(j1_rad)) + 360.0 * cfg.t1
+        j1_new += 360.0 * round((float(init_j123[0]) - j1_new) / 360.0)
+        j2_new = math.degrees(a2_rad)
+        b_rad = a2_rad + psi_rad + ftilt
+        j3_new = _norm_deg(90.0 - math.degrees(b_rad))
+        j3_new += 360.0 * round((float(init_j123[2]) - j3_new) / 360.0)
+        j1, j2, j3 = j1_new, j2_new, j3_new
+    return (float(j1), float(j2), float(j3), j4, j5, j6)
+
+
+def analyze_linear_segment_singularity(
+    joints_a: Sequence[float],
+    joints_b: Sequence[float],
+    model: RobotModel,
+    *,
+    steps: int = 25,
+    uframe_xyzwpr: Sequence[float] | None = None,
+    utool_xyzwpr: Sequence[float] | None = None,
+    scanner_offset_mm: Sequence[float] = DEFAULT_SCANNER_OFFSET_MM,
+    singularity_threshold_deg: float = 5.0,
+) -> LinearSegmentSingularity:
+    """检测 L 直线段中段腕部奇异点并仿真 WJNT 相对 SLERP 的偏差。"""
+    ja = [float(v) for v in joints_a]
+    jb = [float(v) for v in joints_b]
+    if len(ja) != 6 or len(jb) != 6:  # 状态：关节数不足直接报错
+        raise KinematicsError("L 段奇异点检测需要两组 6 轴关节角")
+    ja_t: tuple[float, float, float, float, float, float] = (
+        ja[0], ja[1], ja[2], ja[3], ja[4], ja[5]
+    )
+    jb_t: tuple[float, float, float, float, float, float] = (
+        jb[0], jb[1], jb[2], jb[3], jb[4], jb[5]
+    )
+    fka = forward_kinematics(
+        ja_t, model, uframe_xyzwpr=uframe_xyzwpr, utool_xyzwpr=utool_xyzwpr
+    )
+    fkb = forward_kinematics(
+        jb_t, model, uframe_xyzwpr=uframe_xyzwpr, utool_xyzwpr=utool_xyzwpr
+    )
+    cfg = fka.config
+    fl0 = np.asarray(fka.xyz_mm, dtype=float)
+    fl1 = np.asarray(fkb.xyz_mm, dtype=float)
+    prev_joints: Sequence[float] | None = ja_t
+    min_abs_j5 = abs(float(ja_t[4]))
+    min_t = 0.0
+    span_steps = max(1, int(steps))
+    for i in range(span_steps + 1):
+        t = i / span_steps
+        pos_arr = fl0 + (fl1 - fl0) * t
+        pos = (float(pos_arr[0]), float(pos_arr[1]), float(pos_arr[2]))
+        rot = _slerp_rotation(fka.rotation, fkb.rotation, t)
+        wpr = rot_to_wpr(rot, reference_wpr=fka.wpr_deg)
+        try:
+            ik = inverse_kinematics(
+                pos,
+                wpr,
+                cfg,
+                model,
+                uframe_xyzwpr=uframe_xyzwpr,
+                utool_xyzwpr=utool_xyzwpr,
+                prev_joints_deg=prev_joints,
+            )
+        except KinematicsError:  # 状态：不可达采样点忽略继续
+            continue
+        prev_joints = ik.joints_deg
+        abs_j5 = abs(float(ik.joints_deg[4]))
+        if abs_j5 < min_abs_j5:  # 状态：记录整段最小 |J5| 与位置
+            min_abs_j5 = abs_j5
+            min_t = t
+
+    if min_abs_j5 >= float(singularity_threshold_deg):  # 状态：未命中奇异阈值不仿真
+        return LinearSegmentSingularity(
+            min_abs_j5_deg=float(min_abs_j5),
+            min_t=float(min_t),
+            wjnt_flange_dev_mm=0.0,
+            wjnt_scanner_dev_mm=0.0,
+            wjnt_max_rot_dev_deg=0.0,
+        )
+
+    off = np.asarray(scanner_offset_mm, dtype=float)
+    wjnt_steps = 20
+    init_j123 = (ja_t[0], ja_t[1], ja_t[2])
+    max_flange_dev = 0.0
+    max_scanner_dev = 0.0
+    max_rot_dev = 0.0
+    for i in range(wjnt_steps + 1):
+        t = i / wjnt_steps
+        target = fl0 + (fl1 - fl0) * t
+        wrist = tuple(
+            ja_t[k] + (jb_t[k] - ja_t[k]) * t for k in (3, 4, 5)
+        )
+        joints_w = _solve_wjnt_j123(
+            target, wrist, init_j123, model, cfg, iterations=6
+        )
+        if joints_w is None:  # 状态：不可达采样点忽略继续
+            continue
+        init_j123 = (joints_w[0], joints_w[1], joints_w[2])
+        fkw = forward_kinematics(
+            joints_w, model, uframe_xyzwpr=uframe_xyzwpr, utool_xyzwpr=utool_xyzwpr
+        )
+        fl_w = np.asarray(fkw.xyz_mm, dtype=float)
+        rot_s = _slerp_rotation(fka.rotation, fkb.rotation, t)
+        max_flange_dev = max(max_flange_dev, float(np.linalg.norm(fl_w - target)))
+        sc_w = fl_w + fkw.rotation @ off
+        sc_s = target + rot_s @ off
+        max_scanner_dev = max(max_scanner_dev, float(np.linalg.norm(sc_w - sc_s)))
+        max_rot_dev = max(
+            max_rot_dev, float(rotation_angle_deg(fkw.rotation, rot_s))
+        )
+
+    return LinearSegmentSingularity(
+        min_abs_j5_deg=float(min_abs_j5),
+        min_t=float(min_t),
+        wjnt_flange_dev_mm=float(max_flange_dev),
+        wjnt_scanner_dev_mm=float(max_scanner_dev),
+        wjnt_max_rot_dev_deg=float(max_rot_dev),
     )
 
 
@@ -677,4 +1099,521 @@ def convert_cartesian_pose(
         limit_warnings=tuple(warnings),
         source_joints_deg=source_joints,
         pulses_preserved=bool(preserve_pulses),
+    )
+
+
+# ------- 超限自动修复 -------
+
+
+@dataclass(frozen=True)
+class LimitRepairResult:
+    """单点超限修复结果，记录修复等级、位移与说明。"""
+
+    joints_deg: tuple[float, float, float, float, float, float]
+    xyz_mm: tuple[float, float, float]
+    wpr_deg: tuple[float, float, float]
+    config: FanucConfig
+    rail_mm: float | None
+    rail_delta_mm: float
+    level: str
+    pos_shift_mm: float
+    rot_shift_deg: float
+    detail: str
+
+
+def _fold_axis(value: float, lo: float, hi: float) -> float:
+    """将关节角按 360 度整圈折回限位区间。"""
+    val = float(value)
+    if lo - 1e-9 <= val <= hi + 1e-9:  # 状态：已限位内直接返回
+        return val
+    if val > hi:
+        val -= 360.0 * math.ceil((val - hi) / 360.0)
+    else:
+        val += 360.0 * math.ceil((lo - val) / 360.0)
+    while val > hi + 1e-9:  # 状态：确保折叠后落在区间内
+        val -= 360.0
+    while val < lo - 1e-9:
+        val += 360.0
+    return val
+
+
+def _align_fold_axis(value: float, ref: float, lo: float, hi: float) -> float:
+    """在限位区间内枚举整圈，选离参考角最近的对齐值。"""
+    base = _fold_axis(value, lo, hi)
+    ref_val = float(ref)
+    best = base
+    best_dist = abs(base - ref_val)
+    for shift in range(-2, 3):  # 状态：在就近折叠附近枚举合法整圈
+        cand = base + 360.0 * shift
+        if lo - 1e-9 <= cand <= hi + 1e-9 and abs(cand - ref_val) < best_dist:
+            best = cand
+            best_dist = abs(cand - ref_val)
+    return best
+
+
+def _clamp_axis(value: float, lo: float, hi: float, margin: float) -> float:
+    """按安全裕度收缩区间后钳制关节角。"""
+    eff_lo, eff_hi = lo + margin, hi - margin
+    if eff_lo > eff_hi:  # 状态：裕度超过区间宽度时退化为原限位
+        eff_lo, eff_hi = lo, hi
+    return min(max(float(value), eff_lo), eff_hi)
+
+
+def _wrist_centre_deg(
+    j1: float, j2: float, j3: float, model: RobotModel
+) -> tuple[float, float, float]:
+    """按解析几何直接计算腕心坐标，供 J3 扫描快速评估。"""
+    a1r = math.radians(j1)
+    a2r = math.radians(j2)
+    b = math.radians(90.0 - j3)
+    rho = (
+        model.a1_mm
+        + model.a2_mm * math.sin(a2r)
+        + model.d4_mm * math.sin(b)
+        - model.a3_mm * math.cos(b)
+    )
+    z = model.a2_mm * math.cos(a2r) + model.d4_mm * math.cos(b) + model.a3_mm * math.sin(b)
+    return (float(rho * math.cos(a1r)), float(rho * math.sin(a1r)), float(z))
+
+
+def _joint_changes_text(old: Sequence[float], new: Sequence[float]) -> str:
+    """生成关节角变化的中文片段，用于修复说明。"""
+    parts: list[str] = []
+    for idx in range(6):
+        before = float(old[idx])
+        after = float(new[idx])
+        if abs(after - before) >= 5e-4:  # 状态：仅记录显示精度可见的变化
+            parts.append(f"J{idx + 1} {before:.3f}° -> {after:.3f}°")
+    return "，".join(parts)
+
+
+def _only_j5_limited(joints: Sequence[float], model: RobotModel) -> bool:
+    """判断当前超限是否仅由 J5 单轴引起。"""
+    any_j5 = False
+    for idx, (lo, hi) in enumerate(model.limits_deg):
+        val = float(joints[idx])
+        if val < lo - 1e-6 or val > hi + 1e-6:
+            if idx != 4:  # 状态：其它轴超限不适用 J5 特判
+                return False
+            any_j5 = True
+    rng = j3_interlock_range(float(joints[1]), model)
+    if rng is not None:
+        j3 = float(joints[2])
+        if j3 < rng[0] - 1e-6 or j3 > rng[1] + 1e-6:  # 状态：互锁也超限时不走特判
+            return False
+    return any_j5
+
+
+def repair_pose_limits(
+    joints_deg: Sequence[float],
+    target_model: RobotModel,
+    *,
+    rail_mm: float | None = None,
+    rail_limits_mm: tuple[float, float] = (-100.0, 3500.0),
+    rail_axis_sign: float = 1.0,
+    uframe_xyzwpr: Sequence[float] | None = None,
+    utool_xyzwpr: Sequence[float] | None = None,
+    reference_wpr: Sequence[float] | None = None,
+    margin_deg: float = 0.2,
+) -> LimitRepairResult:
+    """按 L1 无损到 L2 保姿态微调的顺序自动修复目标机型超限。"""
+    j0 = tuple(float(v) for v in joints_deg)
+    if len(j0) != 6:  # 状态：关节数不足直接报错
+        raise KinematicsError(f"关节角需要 6 个分量: {joints_deg!r}")
+    j0_t: tuple[float, float, float, float, float, float] = (
+        j0[0], j0[1], j0[2], j0[3], j0[4], j0[5]
+    )
+    ref = tuple(float(v) for v in reference_wpr) if reference_wpr is not None else None
+    fk0 = forward_kinematics(
+        j0_t,
+        target_model,
+        uframe_xyzwpr=uframe_xyzwpr,
+        utool_xyzwpr=utool_xyzwpr,
+        reference_wpr=ref,
+    )
+    if not check_joint_limits(j0_t, target_model):  # 状态：无超限直接返回
+        return LimitRepairResult(
+            joints_deg=j0_t,
+            xyz_mm=fk0.xyz_mm,
+            wpr_deg=fk0.wpr_deg,
+            config=fk0.config,
+            rail_mm=rail_mm,
+            rail_delta_mm=0.0,
+            level="NONE",
+            pos_shift_mm=0.0,
+            rot_shift_deg=0.0,
+            detail="关节角均在目标机型限位内",
+        )
+
+    rail_lo, rail_hi = float(rail_limits_mm[0]), float(rail_limits_mm[1])
+    sign = float(rail_axis_sign)
+    dE1_opt: float | None = None
+    if rail_mm is not None and uframe_xyzwpr is None:  # 状态：计算理想导轨位移使腕心 X 归零
+        wc_model = get_model(
+            target_model.name,
+            d4_override=target_model.d4_mm,
+            d6_override=0.0,
+        )
+        wc0 = forward_kinematics(j0_t, wc_model).xyz_mm
+        dE1_opt = min(
+            max(sign * wc0[0], rail_lo - float(rail_mm)),
+            rail_hi - float(rail_mm),
+        )
+
+    def _rail_ik(dE: float) -> tuple[float, float, float, float, float, float] | None:
+        """尝试按导轨位移调整目标法兰 X，返回折回限位后的关节角。"""
+        new_xyz = (
+            fk0.xyz_mm[0] - sign * dE,
+            fk0.xyz_mm[1],
+            fk0.xyz_mm[2],
+        )
+        cfg = fk0.config
+        try:
+            ik = inverse_kinematics(
+                new_xyz,
+                fk0.wpr_deg,
+                cfg,
+                target_model,
+                uframe_xyzwpr=None,
+                utool_xyzwpr=utool_xyzwpr,
+                prev_joints_deg=j0_t,
+            )
+        except KinematicsError:
+            return None
+        if ik.pos_err_mm > 1e-2 or ik.rot_err_deg > 1e-2:  # 状态：逆解回代精度不足
+            return None
+        joints = list(ik.joints_deg)
+        joints[3] = _align_fold_axis(joints[3], j0_t[3], *target_model.limits_deg[3])
+        joints[5] = _align_fold_axis(joints[5], j0_t[5], *target_model.limits_deg[5])
+        cand: tuple[float, float, float, float, float, float] = (
+            joints[0], joints[1], joints[2], joints[3], joints[4], joints[5]
+        )
+        return cand
+
+    def _rail_ok(dE: float, margin: float) -> tuple[float, float, float, float, float, float] | None:
+        """检验导轨位移候选是否满足精度与裕度限位。"""
+        if rail_mm is not None and (
+            float(rail_mm) + dE < rail_lo - 1e-6 or float(rail_mm) + dE > rail_hi + 1e-6
+        ):
+            return None
+        cand = _rail_ik(dE)
+        if cand is None:
+            return None
+        if check_joint_limits(cand, target_model, margin_deg=margin):  # 状态：仍越限则不可用
+            return None
+        return cand
+
+    def _rail_bisect(
+        fail_d: float,
+        ok_d: float,
+        ok_joints: tuple[float, float, float, float, float, float],
+        margin: float,
+        steps: int,
+    ) -> tuple[float, tuple[float, float, float, float, float, float]]:
+        """在不可行与可行端之间二分逼近最小导轨位移。"""
+        a, b = fail_d, ok_d
+        best_d = ok_d
+        best_j = ok_joints
+        for _ in range(steps):
+            mid = 0.5 * (a + b)
+            cand = _rail_ok(mid, margin)
+            if cand is not None:
+                best_d = mid
+                best_j = cand
+                b = mid
+            else:
+                a = mid
+        return (best_d, best_j)
+
+    def _find_rail(margin: float) -> tuple[float, tuple[float, float, float, float, float, float]] | None:
+        """按当前安全裕度寻找最小导轨补偿量。"""
+        if dE1_opt is None or rail_mm is None:
+            return None
+        opt_joints = _rail_ok(dE1_opt, margin)
+        if opt_joints is not None:  # 状态：理想位移可行时二分逼近最小补偿
+            return _rail_bisect(0.0, dE1_opt, opt_joints, margin, 14)
+        if j0_t[1] <= target_model.limits_deg[1][1]:  # 状态：仅 J2 不超过上限时尝试正负双向探测
+            prev_fail = {1.0: 0.0, -1.0: 0.0}
+            for mag in (20.0, 50.0, 100.0, 180.0, 280.0, 400.0, 600.0, 900.0, 1200.0):
+                for direction in (1.0, -1.0):
+                    dE = direction * mag
+                    if float(rail_mm) + dE < rail_lo - 1e-6 or float(rail_mm) + dE > rail_hi + 1e-6:
+                        continue
+                    cand = _rail_ok(dE, margin)
+                    if cand is not None:
+                        return _rail_bisect(
+                            direction * prev_fail[direction],
+                            dE,
+                            cand,
+                            margin,
+                            12,
+                        )
+                    prev_fail[direction] = mag
+        return None
+
+    if rail_mm is not None and uframe_xyzwpr is None:  # 状态：优先尝试 L1 导轨无损补偿
+        for margin in (0.5, 0.15):
+            found = _find_rail(margin)
+            if found is not None:
+                dE_use, joints_use = found
+                new_rail = float(rail_mm) + dE_use
+                fk_new = forward_kinematics(
+                    joints_use,
+                    target_model,
+                    utool_xyzwpr=utool_xyzwpr,
+                    reference_wpr=ref,
+                )
+                jtext = _joint_changes_text(j0_t, joints_use)
+                detail = f"导轨 {float(rail_mm):.3f} -> {new_rail:.3f} mm ({dE_use:+.3f} mm)"
+                if jtext:
+                    detail += f"，{jtext}"
+                detail += "，空间位姿 0.000 mm / 0.000° 无损"
+                return LimitRepairResult(
+                    joints_deg=joints_use,
+                    xyz_mm=fk_new.xyz_mm,
+                    wpr_deg=fk_new.wpr_deg,
+                    config=fk_new.config,
+                    rail_mm=new_rail,
+                    rail_delta_mm=dE_use,
+                    level="L1_RAIL",
+                    pos_shift_mm=0.0,
+                    rot_shift_deg=0.0,
+                    detail=detail,
+                )
+
+    # ------- L2 保姿态微调 -------
+
+    def _delta_out(dp_base: tuple[float, float, float]) -> tuple[float, float, float]:
+        """将基坐标位移转换到用户坐标系输出方向。"""
+        if uframe_xyzwpr is None:  # 状态：无用户系无需旋转
+            return dp_base
+        uf = [float(v) for v in uframe_xyzwpr]
+        rot = wpr_to_rot(uf[3], uf[4], uf[5])
+        vec = rot.T @ np.asarray(dp_base, dtype=float)
+        return (float(vec[0]), float(vec[1]), float(vec[2]))
+
+    def _solve_pose(
+        start_joints: tuple[float, float, float, float, float, float],
+        start_fk: FKResult,
+    ) -> tuple[
+        float,
+        tuple[float, float, float, float, float, float],
+        FKResult,
+    ] | None:
+        """在候选起点附近扫描 J3 并精确反解保姿态最小位移解。"""
+        j_c = list(start_joints)
+        for axis in (0, 1):  # 状态：先钳制 J1/J2 并保留安全裕度
+            lo, hi = target_model.limits_deg[axis]
+            j_c[axis] = _clamp_axis(j_c[axis], lo, hi, margin_deg)
+        j3_lo, j3_hi = target_model.limits_deg[2]
+        j3_lo += margin_deg
+        j3_hi -= margin_deg
+        rng = j3_interlock_range(j_c[1], target_model)
+        if rng is not None:  # 状态：J3 有效区间合并单轴与互锁
+            j3_lo = max(j3_lo, rng[0] + margin_deg)
+            j3_hi = min(j3_hi, rng[1] - margin_deg)
+        if j3_lo > j3_hi:
+            return None
+        center = float(j_c[2])
+        scan_lo = max(center - 12.0, j3_lo)
+        scan_hi = min(center + 12.0, j3_hi)
+        if scan_lo > scan_hi:  # 状态：扫描窗口与有效区间无交时取最近边界
+            scan_lo = scan_hi = j3_lo if center < j3_lo else j3_hi
+
+        wc_c = start_fk.wrist_centre_mm
+
+        def _score(j3_val: float) -> tuple[float, float]:
+            wc = _wrist_centre_deg(j_c[0], j_c[1], j3_val, target_model)
+            return (math.dist(wc, wc_c), j3_val)
+
+        coarse = [scan_lo + (scan_hi - scan_lo) * i / 48.0 for i in range(49)]
+        scored = [_score(j3) for j3 in coarse]
+        best_coarse = min(scored, key=lambda item: item[0])[1]
+        fine_lo = max(scan_lo, best_coarse - 0.6)
+        fine_hi = min(scan_hi, best_coarse + 0.6)
+        fine = [fine_lo + (fine_hi - fine_lo) * i / 24.0 for i in range(25)]
+        scored.extend(_score(j3) for j3 in fine)
+        scored.sort(key=lambda item: item[0])
+        top: list[tuple[float, float]] = []
+        seen: set[float] = set()
+        for item in scored:
+            key = round(item[1], 6)
+            if key in seen:  # 状态：去除粗扫细扫重复点
+                continue
+            seen.add(key)
+            top.append(item)
+            if len(top) >= 8:
+                break
+
+        best_result: tuple[
+            float,
+            tuple[float, float, float, float, float, float],
+            FKResult,
+        ] | None = None
+        for _, j3_val in top:
+            wc_try = _wrist_centre_deg(j_c[0], j_c[1], j3_val, target_model)
+            dp_base = (
+                wc_try[0] - wc_c[0],
+                wc_try[1] - wc_c[1],
+                wc_try[2] - wc_c[2],
+            )
+            dp_out = _delta_out(dp_base)
+            target_xyz = (
+                start_fk.xyz_mm[0] + dp_out[0],
+                start_fk.xyz_mm[1] + dp_out[1],
+                start_fk.xyz_mm[2] + dp_out[2],
+            )
+            cfg = start_fk.config
+            prev_joints = (
+                j_c[0],
+                j_c[1],
+                j3_val,
+                float(start_joints[3]),
+                float(start_joints[4]),
+                float(start_joints[5]),
+            )
+            try:
+                ik = inverse_kinematics(
+                    target_xyz,
+                    start_fk.wpr_deg,
+                    cfg,
+                    target_model,
+                    uframe_xyzwpr=uframe_xyzwpr,
+                    utool_xyzwpr=utool_xyzwpr,
+                    prev_joints_deg=prev_joints,
+                )
+            except KinematicsError:
+                continue
+            if ik.pos_err_mm > 1e-2 or ik.rot_err_deg > 1e-2:
+                continue
+            joints = list(ik.joints_deg)
+            joints[3] = _align_fold_axis(
+                joints[3], float(start_joints[3]), *target_model.limits_deg[3]
+            )
+            joints[5] = _align_fold_axis(
+                joints[5], float(start_joints[5]), *target_model.limits_deg[5]
+            )
+            jt: tuple[float, float, float, float, float, float] = (
+                joints[0], joints[1], joints[2], joints[3], joints[4], joints[5]
+            )
+            if check_joint_limits(jt, target_model, margin_deg=margin_deg * 0.5):
+                continue
+            fk_new = forward_kinematics(
+                jt,
+                target_model,
+                uframe_xyzwpr=uframe_xyzwpr,
+                utool_xyzwpr=utool_xyzwpr,
+                reference_wpr=ref,
+            )
+            shift = math.dist(fk_new.xyz_mm, start_fk.xyz_mm)
+            if best_result is None or shift < best_result[0]:
+                best_result = (shift, jt, fk_new)
+        return best_result
+
+    base_solution = _solve_pose(j0_t, fk0)
+    move_solution = None
+    move_rail: float | None = None
+    if (
+        rail_mm is not None
+        and uframe_xyzwpr is None
+        and dE1_opt is not None
+        and abs(dE1_opt) > 1.0
+    ):  # 状态：理想导轨位置可解时加入 L2 候选
+        rail_joints = _rail_ik(dE1_opt)
+        if rail_joints is not None:
+            rail_fk = forward_kinematics(
+                rail_joints,
+                target_model,
+                utool_xyzwpr=utool_xyzwpr,
+                reference_wpr=ref,
+            )
+            move_solution = _solve_pose(rail_joints, rail_fk)
+            move_rail = float(rail_mm) + dE1_opt
+
+    chosen: tuple[
+        tuple[float, tuple[float, float, float, float, float, float], FKResult],
+        float,
+        float | None,
+    ] | None = None
+    if base_solution is not None and move_solution is not None:
+        if move_solution[0] + 1.5 < base_solution[0]:  # 状态：动导轨需明显更小位移才采用
+            chosen = (move_solution, dE1_opt or 0.0, move_rail)
+        else:
+            chosen = (base_solution, 0.0, rail_mm)
+    elif base_solution is not None:
+        chosen = (base_solution, 0.0, rail_mm)
+    elif move_solution is not None:
+        chosen = (move_solution, dE1_opt or 0.0, move_rail)
+
+    if chosen is not None:
+        (shift, joints_use, fk_new), rail_delta, rail_use = chosen
+        if not (_only_j5_limited(j0_t, target_model) and shift > 50.0):
+            jtext = _joint_changes_text(j0_t, joints_use)
+            detail = f"{jtext}，" if jtext else ""
+            if abs(float(rail_delta)) > 1e-6 and rail_mm is not None and rail_use is not None:
+                # 状态：导轨有实际位移时前置导轨变化说明
+                detail = (
+                    f"导轨 {float(rail_mm):.3f} -> {float(rail_use):.3f} mm "
+                    f"({float(rail_delta):+.3f} mm)，" + detail
+                )
+            detail += f"法兰偏移 {shift:.3f} mm，姿态误差 0.000°"
+            return LimitRepairResult(
+                joints_deg=joints_use,
+                xyz_mm=fk_new.xyz_mm,
+                wpr_deg=fk_new.wpr_deg,
+                config=fk_new.config,
+                rail_mm=rail_use,
+                rail_delta_mm=float(rail_delta),
+                level="L2_POSE",
+                pos_shift_mm=float(shift),
+                rot_shift_deg=0.0,
+                detail=detail,
+            )
+
+    # ------- L2 关节钳制保底 -------
+
+    clamp_j = list(j0_t)
+    for axis in (3, 5):  # 状态：J4/J6 按整圈折回限位
+        lo, hi = target_model.limits_deg[axis]
+        clamp_j[axis] = _fold_axis(clamp_j[axis], lo, hi)
+    clamp_j[0] = _clamp_axis(clamp_j[0], *target_model.limits_deg[0], margin_deg)
+    clamp_j[1] = _clamp_axis(clamp_j[1], *target_model.limits_deg[1], margin_deg)
+    clamp_j[4] = _clamp_axis(clamp_j[4], *target_model.limits_deg[4], margin_deg)
+    j3_lo, j3_hi = target_model.limits_deg[2]
+    j3_lo += margin_deg
+    j3_hi -= margin_deg
+    rng = j3_interlock_range(clamp_j[1], target_model)
+    if rng is not None:  # 状态：J3 钳制同时满足互锁
+        j3_lo = max(j3_lo, rng[0] + margin_deg)
+        j3_hi = min(j3_hi, rng[1] - margin_deg)
+    if j3_lo > j3_hi:  # 状态：互锁区间退化时回退单轴限位
+        j3_lo = target_model.limits_deg[2][0] + margin_deg
+        j3_hi = target_model.limits_deg[2][1] - margin_deg
+    clamp_j[2] = min(max(float(clamp_j[2]), j3_lo), j3_hi)
+    jt: tuple[float, float, float, float, float, float] = (
+        clamp_j[0], clamp_j[1], clamp_j[2], clamp_j[3], clamp_j[4], clamp_j[5]
+    )
+    fk_new = forward_kinematics(
+        jt,
+        target_model,
+        uframe_xyzwpr=uframe_xyzwpr,
+        utool_xyzwpr=utool_xyzwpr,
+        reference_wpr=ref,
+    )
+    pos_shift = math.dist(fk_new.xyz_mm, fk0.xyz_mm)
+    rot_shift = rotation_angle_deg(fk0.rotation, fk_new.rotation)
+    jtext = _joint_changes_text(j0_t, jt)
+    detail = f"{jtext}，" if jtext else ""
+    detail += f"法兰偏移 {pos_shift:.3f} mm，姿态误差 {rot_shift:.3f}°"
+    return LimitRepairResult(
+        joints_deg=jt,
+        xyz_mm=fk_new.xyz_mm,
+        wpr_deg=fk_new.wpr_deg,
+        config=fk_new.config,
+        rail_mm=rail_mm,
+        rail_delta_mm=0.0,
+        level="L2_CLAMP",
+        pos_shift_mm=float(pos_shift),
+        rot_shift_deg=float(rot_shift),
+        detail=detail,
     )
