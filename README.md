@@ -5,4 +5,9 @@
 ```mermaid
 flowchart LR
     A("旧程序 210F") -->|逆解| B("旧关节角") -->|减速比换算| C("真实关节角") -->|正解| D("新程序 125L")
+    D -->|离线编译| E("二进制 TP")
 ```
+
+[使用说明](./docs/usage.md)
+
+[直线段安全与插补说明](./docs/linear-segment-safety.md)
