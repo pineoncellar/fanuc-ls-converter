@@ -145,10 +145,10 @@ def test_gui_self_test_with_conversion(tmp_path):
     proc = _run_gui_self_test(str(src), str(out))
     assert proc.returncode == 0, proc.stderr
     assert "GUI_SELF_TEST_OK" in proc.stdout
-    assert (out / "joint" / "GUITEST1.LS").exists()
     assert (out / "125l" / "GUITEST1.LS").exists()
     assert (out / "tp" / "GUITEST1.tp").exists()
     assert (out / "conversion_report.csv").exists()
+    assert not (out / "joint").exists()
 
 
 # ------- 无头 ConverterApp 逻辑 -------
@@ -175,7 +175,7 @@ def test_build_convert_options_from_form(app):
     assert app.preset_label_var.get().find("1730") >= 0
     assert app.preset_label_var.get().find("保脉冲: 开启") >= 0
     assert app.report_var.get() is True
-    assert app.mode_var.get() == "both"
+    assert app.mode_var.get() == "cart"
 
     app.preserve_pulses_var.set(False)
     app.update_preset_label()
@@ -234,14 +234,14 @@ def test_auto_repair_toggle_default_and_strategy(app):
 
 def test_emit_tp_toggle_default_and_strategy(app):
     assert app.emit_tp_var.get() is True
-    assert "直接编译 .TP 开启" in app.strategy_var.get()
+    assert "125L LS + TP" in app.strategy_var.get()
 
     app.emit_tp_var.set(False)
     app._refresh_strategy_text()
-    assert "直接编译 .TP 关闭" in app.strategy_var.get()
+    assert "仅输出 125L LS" in app.strategy_var.get()
     app.emit_tp_var.set(True)
     app._refresh_strategy_text()
-    assert "直接编译 .TP 开启" in app.strategy_var.get()
+    assert "125L LS + TP" in app.strategy_var.get()
 
 
 def test_gui_tp_report_success_and_error_display(app, tmp_path):
@@ -474,6 +474,7 @@ def test_shop_floor_default_mode_and_toggles(app):
     assert app.engineer_mode_var.get() is False
     assert tuple(app.tree["displaycolumns"]) == SHOP_DISPLAY_COLUMNS
     assert app.log_visible_var.get() is False
+    assert bool(app.eng_adv_frame.winfo_manager()) is False
 
     app._toggle_log_drawer()
     assert app.log_visible_var.get() is True
@@ -484,6 +485,7 @@ def test_shop_floor_default_mode_and_toggles(app):
     assert app.engineer_mode_var.get() is True
     assert tuple(app.tree["displaycolumns"]) == TREE_COLUMNS
     assert app.log_visible_var.get() is True
+    assert bool(app.eng_adv_frame.winfo_manager()) is True
     assert str(app.notebook.tab(app.tab_point, "state")) == "normal"
     assert str(app.notebook.tab(app.tab_verify, "state")) == "normal"
 

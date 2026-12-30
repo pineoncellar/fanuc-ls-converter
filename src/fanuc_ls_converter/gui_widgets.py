@@ -296,7 +296,7 @@ def make_action_button(
 
 # ------- 精简页眉 -------
 class MinimalHeader(tk.Frame):
-    """白底极简页眉：图标、标题、型号标签与单个工程师模式切换按钮。"""
+    """与主背景一致的紧凑顶部操作栏：仅保留工程师模式切换按钮。"""
 
     def __init__(
         self,
@@ -305,16 +305,12 @@ class MinimalHeader(tk.Frame):
         icon_photo: tk.PhotoImage | None = None,
         on_toggle_mode,
     ) -> None:
-        super().__init__(parent, bg=BG_CARD, highlightthickness=0)
+        super().__init__(parent, bg=BG_APP, highlightthickness=0)
         self._icon_photo = icon_photo
-        self._header_icon = None
         self._engineer_enabled = False
 
-        body = tk.Frame(self, bg=BG_CARD)
-        body.pack(fill="x", padx=20, pady=10)
-
         self.mode_button = make_action_button(
-            body,
+            self,
             "工程师工具",
             on_toggle_mode,
             kind="secondary",
@@ -322,37 +318,7 @@ class MinimalHeader(tk.Frame):
             padx=12,
             pady=4,
         )
-        self.mode_button.pack(side="right", padx=(8, 0))
-
-        if icon_photo is not None:
-            try:
-                # 状态：将 48x48 图标降采样以保持页眉紧凑
-                if icon_photo.width() > 28:
-                    self._header_icon = icon_photo.subsample(2, 2)
-                else:
-                    self._header_icon = icon_photo
-            except Exception:
-                self._header_icon = icon_photo
-            if self._header_icon is not None:
-                icon_label = tk.Label(body, image=self._header_icon, bg=BG_CARD)
-                icon_label.pack(side="left", padx=(0, 8))
-
-        tk.Label(
-            body,
-            text="FANUC 程序转换工具",
-            bg=BG_CARD,
-            fg=TEXT_MAIN,
-            font=("Microsoft YaHei UI", 12, "bold"),
-        ).pack(side="left")
-        tk.Label(
-            body,
-            text="210F -> 125L",
-            bg=BG_CARD,
-            fg=TEXT_MUTED,
-            font=("Microsoft YaHei UI", 9),
-        ).pack(side="left", padx=(8, 0))
-
-        tk.Frame(self, bg=BORDER_CARD, height=1).pack(fill="x")
+        self.mode_button.pack(side="right", padx=22, pady=(10, 0))
 
     def set_engineer_mode(self, enabled: bool) -> None:
         """更新工程师模式切换按钮文案与强调色。"""

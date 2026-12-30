@@ -54,7 +54,7 @@ from .validation_data import verify_benchmark
 
 # ------- 常量与字体 -------
 
-WINDOW_TITLE = "FANUC 210F -> 125L .LS 转换工具"
+WINDOW_TITLE = "FANUC 210F -> 125L 程序转换工具"
 WINDOW_GEOMETRY = "1020x680"
 WINDOW_MIN_SIZE = (860, 560)
 MODEL_NAMES = ("210F", "125L", "165F", "210F_IC")
@@ -239,7 +239,7 @@ class ConverterApp:
         self.input_var = tk.StringVar()
         self.output_var = tk.StringVar()
         self.output_hint_var = tk.StringVar(value=OUTPUT_HINT_DEFAULT)
-        self.mode_var = tk.StringVar(value="both")
+        self.mode_var = tk.StringVar(value="cart")
         self.recursive_var = tk.BooleanVar(value=False)
         self.sync_var = tk.BooleanVar(value=False)
         self.convert_joint_var = tk.BooleanVar(value=False)
@@ -387,13 +387,6 @@ class ConverterApp:
         ).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(
             checks,
-            text="直接编译 .TP",
-            variable=self.emit_tp_var,
-            command=self._refresh_strategy_text,
-            style="Card.TCheckbutton",
-        ).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(
-            checks,
             text="包含子文件夹",
             variable=self.recursive_var,
             style="Card.TCheckbutton",
@@ -457,40 +450,13 @@ class ConverterApp:
             side="left", fill="x", expand=True
         )
 
-        mode_row = tk.Frame(adv_body, bg="#F8FAFC")
-        mode_row.pack(fill="x", pady=4)
-        tk.Label(mode_row, text="输出模式", bg="#F8FAFC", fg=TEXT_MAIN).pack(
-            side="left", padx=(0, 8)
-        )
-        ttk.Radiobutton(
-            mode_row,
-            text="同时输出关节角 LS + 125L 笛卡尔 LS",
-            variable=self.mode_var,
-            value="both",
-            style="Card.TRadiobutton",
-        ).pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(
-            mode_row,
-            text="仅关节角 LS",
-            variable=self.mode_var,
-            value="joint",
-            style="Card.TRadiobutton",
-        ).pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(
-            mode_row,
-            text="仅 125L 笛卡尔 LS",
-            variable=self.mode_var,
-            value="cart",
-            style="Card.TRadiobutton",
-        ).pack(side="left")
-
         check_row = tk.Frame(adv_body, bg="#F8FAFC")
         check_row.pack(fill="x", pady=4)
         ttk.Checkbutton(
             check_row,
-            text="保脉冲减速比换算(210F->125L)",
-            variable=self.preserve_pulses_var,
-            command=self.update_preset_label,
+            text="同时编译为 .TP（默认输出 LS + TP）",
+            variable=self.emit_tp_var,
+            command=self._refresh_strategy_text,
             style="Subtle.TCheckbutton",
         ).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(
@@ -501,18 +467,16 @@ class ConverterApp:
         ).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(
             check_row,
-            text="同步 FILE_NAME",
-            variable=self.sync_var,
-            style="Subtle.TCheckbutton",
-        ).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(
-            check_row,
-            text="原有关节点也转 125L 笛卡尔",
-            variable=self.convert_joint_var,
+            text="保脉冲减速比换算(210F->125L)",
+            variable=self.preserve_pulses_var,
+            command=self.update_preset_label,
             style="Subtle.TCheckbutton",
         ).pack(side="left")
 
-        model_row = tk.Frame(adv_body, bg="#F8FAFC")
+        # 状态：低频工程覆盖项仅在工程师模式下插入展示
+        self.eng_adv_frame = tk.Frame(adv_body, bg="#F8FAFC")
+
+        model_row = tk.Frame(self.eng_adv_frame, bg="#F8FAFC")
         model_row.pack(fill="x", pady=4)
         tk.Label(model_row, text="源机型", bg="#F8FAFC", fg=TEXT_MAIN).pack(side="left", padx=(0, 4))
         self.source_model_combo = ttk.Combobox(
@@ -553,7 +517,7 @@ class ConverterApp:
             font=FONT_MONO,
         ).pack(side="left")
 
-        override_row = tk.Frame(adv_body, bg="#F8FAFC")
+        override_row = tk.Frame(self.eng_adv_frame, bg="#F8FAFC")
         override_row.pack(fill="x", pady=4)
         tk.Label(override_row, text="连杆覆盖(留空用预设)", bg="#F8FAFC", fg=TEXT_MAIN).pack(
             side="left", padx=(0, 8)
@@ -569,7 +533,7 @@ class ConverterApp:
             )
             ttk.Entry(override_row, textvariable=var, width=8).pack(side="left", padx=(0, 10))
 
-        pose_row = tk.Frame(adv_body, bg="#F8FAFC")
+        pose_row = tk.Frame(self.eng_adv_frame, bg="#F8FAFC")
         pose_row.pack(fill="x", pady=4)
         tk.Label(pose_row, text="UFRAME", bg="#F8FAFC", fg=TEXT_MAIN).pack(side="left", padx=(0, 2))
         ttk.Entry(pose_row, textvariable=self.uframe_var, width=24).pack(side="left", padx=(0, 10))
@@ -614,7 +578,7 @@ class ConverterApp:
             font=("Microsoft YaHei UI", 9),
         ).pack(side="left")
 
-        tk.Label(
+        self.strategy_label = tk.Label(
             adv_body,
             textvariable=self.strategy_var,
             bg="#F8FAFC",
@@ -622,7 +586,8 @@ class ConverterApp:
             font=("Microsoft YaHei UI", 9),
             anchor="w",
             justify="left",
-        ).pack(fill="x", pady=(6, 0))
+        )
+        self.strategy_label.pack(fill="x", pady=(6, 0))
 
         self.mode_var.trace_add("write", lambda *_a: self._refresh_strategy_text())
         self.report_var.trace_add("write", lambda *_a: self._refresh_strategy_text())
@@ -1063,6 +1028,12 @@ class ConverterApp:
                 self._x_scroll.grid_remove()
             if not self._log_user_override:
                 self._set_log_visible(False)
+        # 状态：低频工程覆盖项仅在工程师模式展开
+        if hasattr(self, "eng_adv_frame"):
+            if enabled:
+                self.eng_adv_frame.pack(fill="x", pady=4, before=self.strategy_label)
+            else:
+                self.eng_adv_frame.pack_forget()
         self.header.set_engineer_mode(enabled)
         self._sync_results_visibility()
 
@@ -1189,16 +1160,15 @@ class ConverterApp:
         src_name = self.source_model_var.get().strip() or "210F"
         dst_name = self.target_model_var.get().strip() or "125L"
         pulse_text = "保脉冲换算开启" if self.preserve_pulses_var.get() else "保脉冲换算关闭"
-        mode_map = {"both": "同时输出两种 LS", "joint": "仅输出关节角 LS", "cart": "仅输出 125L 笛卡尔 LS"}
-        mode_text = mode_map.get(self.mode_var.get(), "同时输出两种 LS")
+        # 状态：默认输出 125L LS + TP，关闭 TP 时仅输出 125L LS
+        mode_text = "输出 125L LS + TP" if self.emit_tp_var.get() else "仅输出 125L LS"
         report_text = "自动输出汇总表" if self.report_var.get() else "不输出汇总表"
         repair_text = (
             "自动调整超限点(L1/L2)开启" if self.auto_repair_var.get() else "自动调整超限点关闭"
         )
-        tp_text = "直接编译 .TP 开启" if self.emit_tp_var.get() else "直接编译 .TP 关闭"
         self.strategy_var.set(
             f"当前转换策略：{src_name} >> {dst_name}  |  {pulse_text}  |  {mode_text}"
-            f"  |  {report_text}  |  {repair_text}  |  {tp_text}"
+            f"  |  {report_text}  |  {repair_text}"
         )
 
     # ------- 路径选择与预填 -------
@@ -1352,9 +1322,9 @@ class ConverterApp:
             messagebox.showerror("参数错误", str(exc))
             return
 
-        mode = self.mode_var.get()
-        emit_joint = mode in ("both", "joint")
-        emit_target = mode in ("both", "cart")
+        # 状态：GUI 固定输出 125L LS + 可选 TP，不再输出关节角 LS
+        emit_joint = False
+        emit_target = True
         recursive = bool(self.recursive_var.get())
         write_report = bool(self.report_var.get())
         emit_tp = bool(self.emit_tp_var.get())
@@ -1874,10 +1844,11 @@ class ConverterApp:
                 f"风险分级(腕部/扫描球): 高风险 {res.risk_high_count} | "
                 f"中风险 {res.risk_medium_count} | 低风险 {res.risk_low_count}",
             ),
-            ("ok", f"关节版输出: {rec.joint_out or '未写出'}"),
             ("ok", f"125L 笛卡尔输出: {rec.target_out or '未写出'}"),
             ("ok", f"TP 输出: {rec.tp_out or '未写出'}"),
         ]
+        if rec.joint_out:  # 状态：仅实际写出关节角版 LS 时展示该行
+            lines.insert(-2, ("ok", f"关节版输出: {rec.joint_out}"))
         if res.warnings:  # 状态：逐条列出告警
             lines.append(("warn", f"告警 {len(res.warnings)} 条:"))
             for msg in res.warnings:
@@ -2143,6 +2114,8 @@ def _run_self_test(args: list[str]) -> int:
                 input_arg,
                 out_dir,
                 options,
+                emit_joint=False,
+                emit_target=True,
                 emit_tp=True,
                 progress_callback=lambda done, total, name: events.append((done, total, name)),
             )
