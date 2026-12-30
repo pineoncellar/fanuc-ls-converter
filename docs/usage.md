@@ -15,15 +15,15 @@ uv run fanuc-ls-gui
 
 ## 图形界面（现场 Win10）
 
-`uv run fanuc-ls-gui` 启动原生 `tkinter` 桌面工具（窗口标题 `FANUC 210F -> 125L .LS 转换工具`），零额外第三方 GUI 依赖，采用渐进式披露的极简现场界面：
+`uv run fanuc-ls-gui` 启动原生 `tkinter` 桌面工具（窗口标题 `FANUC 210F -> 125L 程序转换工具`），零额外第三方 GUI 依赖，采用渐进式披露的极简现场界面：
 
-- 首屏仅展示源程序选择、「自动修正超限点」「直接编译 .TP」（默认开启）与「包含子文件夹」三个核心开关及「开始转换」主按钮，低频参数全部收入「更多设置」折叠层（含可选 `.rgx` 配置文件与「TP 严格校验」开关）。
+- 首屏仅展示源程序选择、「自动修正超限点」「包含子文件夹」两个核心开关及「开始转换」主按钮，低频参数全部收入「更多设置」折叠层：默认输出 `125L .LS + .TP`（可取消勾选「同时编译为 .TP（默认输出 LS + TP）」改为仅输出 125L LS），并含输出目录、「写出 CSV/JSON 报告」、「保脉冲减速比换算(210F->125L)」、可选 `.rgx` 配置文件与「TP 严格校验」开关；机型 / 链路覆盖（源机型、目标机型、外部导轨方向、d4/d6 连杆覆盖、UFRAME/UTOOL）仅在右上角切到「工程师工具」后展开。
 - 转换完成后按结果分层披露：全部正常通过时仅展示绿色结论卡与「打开输出文件夹」快捷操作（文件清单默认收起，按需点开）；存在超限自动修正、提醒或失败时自动展开 5 列精简清单（可按全部、失败、需留意、通过快速筛选），无需理解专业术语即可判断能否上机。
 - 工程师可随时点击「查看技术日志」展开底部暗色日志抽屉，或点击右上角「工程师工具」解锁全部 10 列误差数据、「单点正逆解速算」与「模型精度自检」页签。
 
 含三个页签：
 
-- 「LS 批量/单文件转换」：选择 `.LS` 文件或程序目录、自动推导输出目录，可选输出模式（两者/仅关节角/仅 125L 笛卡尔）、递归子目录、机型与连杆覆盖、UFRAME/UTOOL，后台线程转换并实时显示进度条、文件汇总表与告警日志；转换中不阻塞界面，转换期间可复制日志。
+- 「LS 批量/单文件转换」：选择 `.LS` 文件或程序目录、自动推导输出目录，固定输出 `125L` 笛卡尔 `.LS`，默认并编译 `.TP`（不输出旧机型关节角 `.LS`），可选递归子目录，工程师模式下可覆盖机型、连杆与 UFRAME/UTOOL，后台线程转换并实时显示进度条、文件汇总表与告警日志；转换中不阻塞界面，转换期间可复制日志。
 - 「单点正逆解速算」：笛卡尔 -> 关节角与 125L 坐标（预填实测示例点），以及关节角 -> 210F/125L 正解对比，方便在现场示教器旁随时核对。
 - 「模型精度自检」：首次切到本页自动运行 `verify_benchmark()`，展示 12 组 210F 实测点、4 组 125L 仿真点与 8 组新真机 125L 实测点完整校验结果。
 
@@ -37,12 +37,11 @@ uv run fanuc-ls-gui
 powershell -ExecutionPolicy Bypass -File .\scripts\build_exe.ps1
 ```
 
-脚本把 `PYINSTALLER_CONFIG_DIR` 指向项目内 `build\pyi_cache`（不依赖系统 AppData），并生成两份产物：
+脚本把 `PYINSTALLER_CONFIG_DIR` 指向项目内 `build\pyi_cache`（不依赖系统 AppData），并生成唯一产物：
 
-- `dist\FANUC-LS-Converter.exe`：单文件版，通过 `--runtime-tmpdir .` 在 `.exe` 同级目录解压临时 `_MEI*` 文件（需所在目录可写，退出后自动删除），完全不依赖系统 `%TEMP%`，可直接拷贝到现场电脑双击运行。
-- `dist\FANUC-LS-Converter-portable\`：绿色目录版（`FANUC-LS-Converter-portable.exe` + `_internal\`），免解压、运行时完全不创建任何临时目录，启动更快，适合系统临时目录或同级目录权限更严格的环境。
+- `dist\FANUC-LS-Converter.exe`：单文件版，通过 `--runtime-tmpdir .` 在 `.exe` 同级目录解压临时 `_MEI*` 文件（需所在目录可写，退出后自动删除），完全不依赖系统 `%TEMP%`，可直接拷贝到现场电脑双击运行；构建前会自动清理遗留的 `dist\FANUC-LS-Converter-portable\` 目录，保证 `dist\` 下仅保留该单文件 exe。
 
-两份产物均为无控制台窗口（`--windowed`）GUI 程序，构建时统一通过 `--icon` 嵌入自定义 `.ico` 应用图标（Windows 资源管理器 / 桌面图标生效），并通过 `--add-data` 将 `assets/app_icon.ico` 与 `assets/app_icon.png` 打包进程序资源目录供窗口与横幅使用；同时通过 `--collect-submodules` 将 `fanuc_ls2tp` 子模块一并打包，产物无需 ROBOGUIDE 即可离线输出 `.TP`；脚本构建完成后自动清理生成的 `*.spec`。`build/`、`dist/` 与 `*.spec` 已在 `.gitignore` 中忽略。
+产物为无控制台窗口（`--windowed`）GUI 程序，构建时统一通过 `--icon` 嵌入自定义 `.ico` 应用图标（Windows 资源管理器 / 桌面图标生效），并通过 `--add-data` 将 `assets/app_icon.ico` 与 `assets/app_icon.png` 打包进程序资源目录供窗口与横幅使用；同时通过 `--collect-submodules` 将 `fanuc_ls2tp` 子模块一并打包，产物无需 ROBOGUIDE 即可离线输出 `.TP`；脚本构建完成后自动清理生成的 `*.spec`。`build/`、`dist/` 与 `*.spec` 已在 `.gitignore` 中忽略。
 
 ## 目录地图
 

@@ -1,6 +1,6 @@
 ﻿# @File build_exe.ps1
-# @Desc 一键构建 Win10 单文件版与免解压绿色目录版 FANUC-LS-Converter exe
-# @Note 在项目根目录执行，产物输出到 dist\FANUC-LS-Converter.exe 与 dist\FANUC-LS-Converter-portable\
+# @Desc 一键构建 Win10 单文件版 FANUC-LS-Converter exe
+# @Note 在项目根目录执行，产物输出到 dist\FANUC-LS-Converter.exe
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -21,7 +21,11 @@ if (-not (Test-Path $iconPath)) {  # 状态：图标缺失时终止构建
     exit 1
 }
 
-# 1) 单文件版：通过 "--runtime-tmpdir=." 在同级目录解压临时 _MEI*，完全不依赖系统 %TEMP%
+# 状态：清理遗留的绿色目录版产物，保证 dist\ 下仅保留单文件 exe
+$legacyPortableDir = Join-Path $projectRoot "dist\FANUC-LS-Converter-portable"
+if (Test-Path $legacyPortableDir) { Remove-Item $legacyPortableDir -Recurse -Force }
+
+# 单文件版：通过 "--runtime-tmpdir=." 在同级目录解压临时 _MEI*，完全不依赖系统 %TEMP%
 uv run pyinstaller --noconfirm --clean --onefile --windowed "--runtime-tmpdir=." --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter --paths src --collect-submodules fanuc_ls_converter --collect-submodules fanuc_ls2tp scripts/run_gui.py
 if ($LASTEXITCODE -ne 0) {  # 状态：构建命令失败直接透传退出码
     exit $LASTEXITCODE
@@ -29,31 +33,12 @@ if ($LASTEXITCODE -ne 0) {  # 状态：构建命令失败直接透传退出码
 $specPath = Join-Path $projectRoot "FANUC-LS-Converter.spec"
 if (Test-Path $specPath) { Remove-Item $specPath -Force }  # 状态：清理生成的 spec 文件
 
-# 2) 绿色目录版：免解压、运行时完全不创建任何临时目录
-uv run pyinstaller --noconfirm --clean --onedir --windowed --icon "$iconPath" --add-data "$assetsData" --name FANUC-LS-Converter-portable --paths src --collect-submodules fanuc_ls_converter --collect-submodules fanuc_ls2tp scripts/run_gui.py
-if ($LASTEXITCODE -ne 0) {  # 状态：构建命令失败直接透传退出码
-    exit $LASTEXITCODE
-}
-$specPath = Join-Path $projectRoot "FANUC-LS-Converter-portable.spec"
-if (Test-Path $specPath) { Remove-Item $specPath -Force }  # 状态：清理生成的 spec 文件
-
 $exePath = Join-Path $projectRoot "dist\FANUC-LS-Converter.exe"
-$portableExePath = Join-Path $projectRoot "dist\FANUC-LS-Converter-portable\FANUC-LS-Converter-portable.exe"
-
 if (-not (Test-Path $exePath)) {
     Write-Error "未找到构建产物: $exePath"
     exit 1
 }
-if (-not (Test-Path $portableExePath)) {
-    Write-Error "未找到构建产物: $portableExePath"
-    exit 1
-}
 
-# 状态：构建成功打印两份产物路径与体积
+# 状态：构建成功打印产物路径与体积
 $sizeMb = (Get-Item $exePath).Length / 1MB
 Write-Host ("构建完成(单文件版): {0} ({1:N2} MB)" -f $exePath, $sizeMb)
-
-$portableDir = Split-Path -Parent $portableExePath
-$portableSizeBytes = (Get-ChildItem -Path $portableDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
-$portableSizeMb = $portableSizeBytes / 1MB
-Write-Host ("构建完成(绿色目录版): {0} (整个目录 {1:N2} MB)" -f $portableExePath, $portableSizeMb)
