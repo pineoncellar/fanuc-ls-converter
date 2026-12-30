@@ -21,6 +21,7 @@ from fanuc_ls2tp import (
 )
 
 from .kinematics import (
+    DEFAULT_RAIL_LIMITS_MM,
     FanucConfig,
     KinematicsError,
     RobotModel,
@@ -95,7 +96,7 @@ class ConvertOptions:
     max_roundtrip_joint_err_deg: float = 0.01
     auto_repair_limits: bool = True
     rail_axis_sign: float = 1.0
-    rail_limits_mm: tuple[float, float] = (-100.0, 3500.0)
+    rail_limits_mm: tuple[float, float] = DEFAULT_RAIL_LIMITS_MM
 
 
 @dataclass(frozen=True)

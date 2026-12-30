@@ -17,6 +17,7 @@ from .converter import (
     convert_path,
 )
 from .kinematics import (
+    DEFAULT_RAIL_LIMITS_MM,
     DEFAULT_SCANNER_OFFSET_MM,
     FanucConfig,
     IKResult,
@@ -66,6 +67,7 @@ __all__ = [
     "compile_ls_text_to_tp",
     "convert_ls_text",
     "convert_path",
+    "DEFAULT_RAIL_LIMITS_MM",
     "DEFAULT_SCANNER_OFFSET_MM",
     "FanucConfig",
     "IKResult",

@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from .converter import BatchConversionReport, ConvertOptions, convert_path
+from .kinematics import DEFAULT_RAIL_LIMITS_MM
 from .validation_data import verify_benchmark
 
 # ------- 参数解析辅助 -------
@@ -26,6 +27,21 @@ def _parse_pose6(raw: str) -> tuple[float, float, float, float, float, float]:
     except ValueError as exc:  # 状态：非数字直接报参数错误
         raise argparse.ArgumentTypeError(f"位姿分量必须是数字: {raw!r}") from exc
     return (values[0], values[1], values[2], values[3], values[4], values[5])
+
+
+def _parse_rail_limits(raw: str) -> tuple[float, float]:
+    """解析外部导轨安全行程上下限参数。"""
+    parts = [item for item in re.split(r"[,\s]+", raw.strip()) if item]
+    if len(parts) != 2:  # 状态：分量数不为 2 直接报参数错误
+        raise argparse.ArgumentTypeError(f"需要 2 个分量 下限,上限: {raw!r}")
+    try:
+        values = tuple(float(item) for item in parts)
+    except ValueError as exc:  # 状态：非数字直接报参数错误
+        raise argparse.ArgumentTypeError(f"导轨行程分量必须是数字: {raw!r}") from exc
+    lo, hi = values[0], values[1]
+    if not lo < hi:  # 状态：下限不小于上限时报参数错误
+        raise argparse.ArgumentTypeError(f"导轨行程下限必须小于上限: {raw!r}")
+    return (lo, hi)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -79,6 +95,12 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=(1.0, -1.0),
         default=1.0,
         help="外部导轨轴方向符号: 1.0 或 -1.0",
+    )
+    convert.add_argument(
+        "--rail-limits",
+        type=_parse_rail_limits,
+        default=DEFAULT_RAIL_LIMITS_MM,
+        help="外部导轨安全行程下限,上限 (mm)，默认 -50,3450",
     )
     convert.add_argument("-r", "--recursive", action="store_true", help="目录模式递归子目录")
     convert.add_argument("--no-report", action="store_true", help="不写出 JSON/CSV 报告")
@@ -193,6 +215,7 @@ def _run_convert(args: argparse.Namespace) -> int:
         sync_filename=args.sync_filename,
         auto_repair_limits=args.auto_repair_limits,
         rail_axis_sign=args.rail_sign,
+        rail_limits_mm=args.rail_limits,
     )
     try:
         report = convert_path(
@@ -228,10 +251,32 @@ def _run_verify() -> int:
     return 0
 
 
+def _normalize_rail_limits_argv(argv: list[str]) -> list[str]:
+    """将负号开头的 --rail-limits 取值合为等号形式，避免被 argparse 误判为选项。"""
+    normalized: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        token = argv[idx]
+        if (
+            token == "--rail-limits"
+            and idx + 1 < len(argv)
+            and len(argv[idx + 1]) > 1
+            and argv[idx + 1][0] == "-"
+            and argv[idx + 1][1].isdigit()
+        ):  # 状态：形如 -40,3425 的负端下限改用 --rail-limits= 形式
+            normalized.append(f"--rail-limits={argv[idx + 1]}")
+            idx += 2
+            continue
+        normalized.append(token)
+        idx += 1
+    return normalized
+
+
 def main(argv: list[str] | None = None) -> int:
     """命令行主入口，返回进程退出码。"""
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(_normalize_rail_limits_argv(raw_argv))
     if args.command == "convert":  # 状态：分派 convert 子命令
         return _run_convert(args)
     if args.command == "verify":  # 状态：分派 verify 子命令

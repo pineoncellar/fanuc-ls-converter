@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from fanuc_ls_converter.kinematics import (
+    DEFAULT_RAIL_LIMITS_MM,
     DEFAULT_SCANNER_OFFSET_MM,
     ConfigParseError,
     FanucConfig,
@@ -405,6 +406,34 @@ def test_repair_pose_limits_l2_clamp_extreme_j5():
     assert result.pos_shift_mm > 0.0
     assert result.rot_shift_deg > 0.0
     assert check_joint_limits(result.joints_deg, model) == ()
+
+
+def test_default_rail_limits_avoid_end_stop_overrun():
+    model = get_model("125L")
+    assert DEFAULT_RAIL_LIMITS_MM == (-50.0, 3450.0)
+
+    # 状态：负端边界不得把导轨推过 -50 mm 顶到机械硬限位
+    neg_joints = (80.143, 57.072, -49.499, 120.277, -126.260, -132.530)
+    neg_result = repair_pose_limits(neg_joints, model, rail_mm=0.02)
+    assert neg_result.rail_mm == pytest.approx(0.02)
+    assert neg_result.rail_delta_mm == 0.0
+    assert neg_result.level == "L2_CLAMP"
+    assert check_joint_limits(neg_result.joints_deg, model) == ()
+
+    # 状态：显式放宽至控制柜软限位时仍可走 L1 导轨补偿
+    wide_result = repair_pose_limits(
+        neg_joints, model, rail_mm=0.02, rail_limits_mm=(-100.0, 3500.0)
+    )
+    assert wide_result.level == "L1_RAIL"
+    assert wide_result.rail_mm < -50.0
+
+    # 状态：正端边界不得把导轨推过 3450 mm 顶到机械硬限位
+    pos_joints = (87.033, 78.530, -29.554, -74.480, -90.969, -52.482)
+    pos_result = repair_pose_limits(pos_joints, model, rail_mm=3422.572)
+    assert pos_result.rail_mm == pytest.approx(3422.572)
+    assert pos_result.rail_delta_mm == 0.0
+    assert pos_result.level == "L2_POSE"
+    assert check_joint_limits(pos_result.joints_deg, model) == ()
 
 
 def test_estimate_scanner_shift_l1_rail_zero_and_l2_clamp_lever():

@@ -663,6 +663,10 @@ def inverse_kinematics(
 # 标定 710 mm 扫描球杠杆偏置：仅用于风险估算，不改任何输出点位坐标
 DEFAULT_SCANNER_OFFSET_MM: tuple[float, float, float] = (-433.43, 0.08, 561.80)
 
+# 外部导轨默认安全行程收紧在控制柜软限位 [-100, 3500] 内侧，
+# 防止 L1_RAIL/L2_POSE 把导轨推到端部机械硬限位触发 SRVO-023 (G:3 A:1)
+DEFAULT_RAIL_LIMITS_MM: tuple[float, float] = (-50.0, 3450.0)
+
 
 def estimate_scanner_shift_mm(
     joints_before: Sequence[float],
@@ -1329,7 +1333,7 @@ def repair_pose_limits(
     target_model: RobotModel,
     *,
     rail_mm: float | None = None,
-    rail_limits_mm: tuple[float, float] = (-100.0, 3500.0),
+    rail_limits_mm: tuple[float, float] = DEFAULT_RAIL_LIMITS_MM,
     rail_axis_sign: float = 1.0,
     uframe_xyzwpr: Sequence[float] | None = None,
     utool_xyzwpr: Sequence[float] | None = None,

@@ -430,6 +430,29 @@ def test_cli_verify_and_invalid_input(tmp_path, capsys):
     assert "转换失败" in capsys.readouterr().err
 
 
+def test_default_rail_limits_and_cli_override(tmp_path):
+    assert ConvertOptions().rail_limits_mm == (-50.0, 3450.0)
+
+    src = _write_sample(tmp_path / "src" / "TESTSYN1.LS", _build_sample_ls())
+    code = main(
+        [
+            "convert", str(src), "-o", str(tmp_path / "out_ok"),
+            "--rail-limits", "-40,3425",
+        ]
+    )
+    assert code == 0
+
+    # 状态：下限不小于上限时参数校验直接拒绝
+    with pytest.raises(SystemExit) as excinfo:
+        main(
+            [
+                "convert", str(src), "-o", str(tmp_path / "out_bad"),
+                "--rail-limits", "100,50",
+            ]
+        )
+    assert excinfo.value.code != 0
+
+
 # ------- 超限自动修复流水线 -------
 
 

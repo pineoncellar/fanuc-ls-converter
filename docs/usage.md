@@ -74,6 +74,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_exe.ps1
 | `--preserve-pulses` / `--no-preserve-pulses` | 默认开启 210F->125L 保脉冲换算；纯同关节角模式用 `--no-preserve-pulses` |
 | `--auto-repair-limits` / `--no-auto-repair-limits` | 默认开启目标机型 L1 无损解绕/导轨补偿与 L2 保姿态微调自动修正超限点；关闭用 `--no-auto-repair-limits` |
 | `--rail-sign` | 外部导轨方向符号（默认 `+1.0`），按需设为 `-1.0` 反向补偿 |
+| `--rail-limits LO,HI` | 外部导轨安全行程上下限（默认 `-50,3450` mm），收紧在控制柜软限位内侧，防止两端机械限位触发 `SRVO-023` |
 | `--emit-tp` / `--no-emit-tp` | 转换后经 `fanuc_ls2tp` 离线编译输出 `.TP`（命令行默认关闭，GUI「直接编译 .TP」默认开启） |
 | `--tp-out` | 单文件模式 `.TP` 输出路径，默认写入输出目录 `tp/` 子目录 |
 | `--rgx` | 可选 ROBOGUIDE `.rgx` 配置文件，缺省使用内置 125L+GP3 配置 |
